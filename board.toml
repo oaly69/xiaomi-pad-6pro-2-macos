@@ -201,7 +201,8 @@
 # The liuqin SM8475/Adreno 730 port uses the reviewed metal2vulkan/Turnip backend; NativeMetal targets Adreno 740/750.
 "gpu_backend" = "m2v"
 "gpu_addon" = true
-"data_gib" = 36
+# Default 20 GiB APFS Data seed matches a 40 GiB lossless unixnu partition (~17.3 GiB verified system windows + ~1 GiB reserve).
+"data_gib" = 20
 "skip_setup" = false
 "data_seed_tool" = "scripts/make-macos-data-seed.py"
 "boot_shims" = true

@@ -1,5 +1,6 @@
 # Hardware gate and lossless dual-system profile for Xiaomi Pad 6 Pro
 # (23046RP50C, liuqin, SM8475, 8 GB RAM / 128 GB UFS, Tianma m81_36_02_0a).
+# Verified against real-device Termux Root read-only preflight on MIUI 14 V14.0.2.0.TMYCNXM.
 # Shared across CI checks, scripts/liuqin_variant.py, installer/, and android-ksu-module/.
 
 schema_version = 1
@@ -10,8 +11,9 @@ model_sku = "23046RP50C"
 soc = "SM8475"
 ram_gb = 8
 storage_gb = 128
+ufs_model = "KLUDG4UHGC-B0E1"
 panel_id = "m81_36_02_0a"
-panel_module = "m81_36_02_0a_dualdsi_dsc_lcd_video"
+panel_module = "mdss_dsi_m81_36_02_0a_dualdsi_dsc_lcd_video"
 panel_vendor = "Tianma"
 touch_ic = "NVT-ts"
 touch_fw = 1
@@ -24,10 +26,30 @@ legacy_partition_names = ["macos"]
 target_macos_gib_default = 40
 target_macos_gib_min = 32
 target_macos_gib_max = 50
-data_size_gib_default = 36
+# 40 GiB unixnu partition minus ~17.3 GiB read-only verified system windows and ~1 GiB reserve => 20 GiB default Data seed.
+data_size_gib_default = 20
 min_android_free_before_gb = 55
 min_android_free_after_gib = 20
 sector_bytes = 4096
+userdata_first_lba = 2758144
+userdata_last_lba = 30491642
+
+[slot_and_lun]
+# On liuqin KLUDG4UHGC-B0E1, both boot_a (sde14) and boot_b (sde43) reside on sde (LUN 4, 192 MiB each);
+# dual Boot LUN switching is sdb (xbl_a/xbl_config_a, LUN 1) <-> sdc (xbl_b/xbl_config_b, LUN 2).
+boot_lun_disk = "sde"
+boot_a_partition = "sde14"
+boot_b_partition = "sde43"
+xbl_a_lun_disk = "sdb"
+xbl_b_lun_disk = "sdc"
+required_inactive_boot_chain = [
+  "xbl", "xbl_config", "abl", "tz", "aop", "hyp", "devcfg",
+  "keymaster", "uefisecapp", "shrm", "cpucp", "qupfw",
+  "dtbo", "vendor_boot", "vbmeta",
+]
+mandatory_backup_partitions = [
+  "boot_a", "boot_b", "tz_a", "tz_b", "dtbo_a", "vendor_boot_a",
+]
 
 [safety_gates]
 min_battery_percent = 50
@@ -38,3 +60,10 @@ forbid_premature_mark_successful = true
 hold_confirm_ms = 2000
 require_touch_direction_self_test = true
 boot_partition_max_bytes = 201326592
+
+[cli_rules]
+# android.hardware.boot@1.2 bootctl prints empty stdout: rc=0 is true, rc=70 (EX_SOFTWARE) is false.
+bootctl_true_rc = 0
+bootctl_false_rcs = [70, 1]
+# /system/bin/sgdisk on MIUI 14 rejects short -p; always use --print (and prefer native binary GPT parsing).
+sgdisk_print_flag = "--print"

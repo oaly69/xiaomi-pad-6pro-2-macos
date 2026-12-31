@@ -14,7 +14,7 @@
 "LIUQIN_RAM_GB" = "8"
 
 ["payload"."runtime"]
-"data_gib" = 36
+"data_gib" = 20
 
 ["payload"."adt"]
 "owned_memory_size" = "0x100000000"

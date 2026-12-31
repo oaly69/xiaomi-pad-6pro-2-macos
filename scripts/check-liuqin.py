@@ -89,8 +89,14 @@ def main():
     ram_gb = str(BOARD.get('firmware', {}).get('defines', {}).get('LIUQIN_RAM_GB', '8'))
     required = reservations.copy()
     if ram_gb == '8':
-        # DarwinFlush took a synchronous external abort here on an 8 GB + 128 GB CSOT tablet.
-        required.append(('DarwinFlush fault page at 0x839700000', 0x839700000, 4096))
+        # Cover HyperOS 3 hole, DarwinFlush fault page, and MIUI 14 V14.0.2.0.TMYCNXM /proc/iomem carveouts.
+        required.extend([
+            ('HyperOS 3 bootloader hole 0x837500000..0x837B00000', 0x837500000, 0x00600000),
+            ('DarwinFlush fault page at 0x839700000', 0x839700000, 4096),
+            ('MIUI 14 DRAM Gap A 0x83AF00000..0x83B500000', 0x83AF00000, 0x00600000),
+            ('MIUI 14 DRAM Gap B 0x83D300000..0x840000000', 0x83D300000, 0x02D00000),
+            ('Low DDR trusted_apps 0xEA000000..0xF1400000', 0xEA000000, 0x07400000),
+        ])
     for name, base, size in required:
         end = base + size
         overlapping = [(row_name, a, s, attrs) for row_name, a, s, attrs in rows
@@ -140,6 +146,13 @@ def main():
         layout = layouts[ram_gb]
     if not any(n == 'DRAM High Main' and a == layout['high_main'] for n, a, s, _ in rows):
         errors.append(f"{ram_gb} GB high DRAM map descriptor missing")
+    if ram_gb == '8':
+        if not any(n == 'DRAM High Main' and a == 0x840000000 and s == 0x13FF00000 and re.search(r'\bConv\b', attrs)
+                   for n, a, s, attrs in rows):
+            errors.append('8 GB DRAM High Main must span 0x840000000..0x97FF00000 as Conv')
+        if not any(n == 'DRAM Top Reserved' and a == 0x97FF00000 and s == 0x00100000 and re.search(r'\bReserv\b', attrs)
+                   for n, a, s, attrs in rows):
+            errors.append('8 GB DRAM Top Reserved must guard 0x97FF00000..0x980000000 as Reserv')
     if any(a + s > layout['high_end'] for _, a, s, _ in rows):
         errors.append(f"memory descriptor exceeds the {ram_gb} GB high DRAM end {layout['high_end']:#x}")
 
@@ -150,6 +163,15 @@ def main():
     payload = BOARD['payload']
     if layout['touch_fw'] not in payload.get('kernel_args', []):
         errors.append(f"{layout['panel']} touch {layout['touch_fw']} kernel argument missing")
+    gate_cfg_path = DEVICE / 'configs/liuqin_8g_tianma_lossless.toml'
+    variant_8g_path = DEVICE / 'variants/8gb.toml'
+    if gate_cfg_path.is_file() and variant_8g_path.is_file():
+        gate_cfg = tomllib.loads(gate_cfg_path.read_text())
+        var_8g = tomllib.loads(variant_8g_path.read_text())
+        if gate_cfg.get('storage_policy', {}).get('data_size_gib_default') != 20:
+            errors.append('configs/liuqin_8g_tianma_lossless.toml data_size_gib_default must be 20 for 40 GiB unixnu')
+        if var_8g.get('payload', {}).get('runtime', {}).get('data_gib') != 20:
+            errors.append('variants/8gb.toml payload.runtime.data_gib default must be 20')
     for name, digest in (
         ('novatek_nt36532_m81_fw_tm.bin', '3d9737da5e0fc3ea64e340c495067d4d6dcbd5ca2a2351fe955ec88fab35da1e'),
         ('novatek_nt36532_m81_fw_csot.bin', '2582cf81d6eeb69b57cb8b18b2afe683e9cd7e20ed0be390e14ed75302b0c584'),
@@ -176,7 +198,7 @@ def main():
         errors.append('macOS payload size must stay 256 MiB for the qualified runtime addon')
     boot_limit = BOARD.get('bootimg', {}).get('max_image_bytes')
     if boot_limit != 201326592:
-        errors.append('bootimg.max_image_bytes must fit the 192 MiB boot_a partition')
+        errors.append('bootimg.max_image_bytes must fit the 192 MiB boot_a/boot_b partition on sde')
 
     report = {
         'descriptors': len(rows),

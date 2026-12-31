@@ -18,7 +18,7 @@ Options:
                           Metal GPU backend (default/qualified for liuqin: m2v metal2vulkan/Turnip).
   --ram <8gb|12gb>        Hardware variant: default 8 GB + 128 GB Tianma (touch-fw=1); 12gb selects 12 GB + 256 GB CSOT.
   --touch-fw <1|0>        Touch firmware override (default: 1 for Tianma m81_36_02_0a, 0 for CSOT m81_42_02_0b).
-  --data-gib <GiB>        macOS Data volume seed size in GiB (default: 36 on 8gb lossless dual-boot).
+  --data-gib <GiB>        macOS Data volume seed size in GiB (default: 20 on 8gb lossless dual-boot).
   --uefi <path>           Path to uefi-sheng checkout (forwarded to unixnu).
   --init-data             Create a new installation Data seed if none exists (forwarded).
   --dry-run               Print resolved paths, defconfig and command without building.
