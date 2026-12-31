@@ -20,7 +20,6 @@ import shutil
 import struct
 import subprocess
 import sys
-import tempfile
 from dataclasses import dataclass, asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -366,9 +365,21 @@ def _run_mode1_default(plan_obj, *, log_fn=lambda msg: None, f2fs_ko_path=DEFAUL
     old_bytes = (plan_obj.old_userdata_last_lba - plan_obj.userdata_first_lba + 1) * SECTOR
     before_blocks = read_f2fs_super_blocks(plan_obj.userdata_node)
 
-    with tempfile.TemporaryDirectory(prefix='unixnu-f2fs-') as mnt:
+    mnt = Path('/data')
+    mounts_txt = Path('/proc/mounts').read_text(encoding='utf-8')
+    already_mounted = [
+        line for line in mounts_txt.splitlines()
+        if len(line.split()) >= 2 and line.split()[1] == '/data'
+    ]
+    need(not already_mounted, '/data 已被其他设备挂载，拒绝执行模式 1 缩容')
+    created_data = False
+    if not mnt.exists():
+        mnt.mkdir(parents=True)
+        created_data = True
+    need(mnt.is_dir(), '/data 不是有效目录')
+    try:
         log_fn(f'挂载明文 F2FS {plan_obj.userdata_node} -> {mnt}')
-        subprocess.run(['mount', '-t', 'f2fs', plan_obj.userdata_node, mnt], check=True)
+        subprocess.run(['mount', '-t', 'f2fs', plan_obj.userdata_node, str(mnt)], check=True)
         try:
             log_fn(f'执行 f2fs-shrink shrink ({before_blocks} -> <= {limit_blocks} blocks)')
             subprocess.run(
@@ -377,7 +388,13 @@ def _run_mode1_default(plan_obj, *, log_fn=lambda msg: None, f2fs_ko_path=DEFAUL
             )
         finally:
             log_fn(f'卸载 {mnt}')
-            subprocess.run(['umount', mnt], check=True)
+            subprocess.run(['umount', str(mnt)], check=True)
+    finally:
+        if created_data:
+            try:
+                mnt.rmdir()
+            except OSError:
+                pass
     log_fn('执行 fsck.f2fs 只读完整性校验')
     subprocess.run([fsck_bin, '--dry-run', plan_obj.userdata_node], check=True)
     after_blocks = read_f2fs_super_blocks(plan_obj.userdata_node)

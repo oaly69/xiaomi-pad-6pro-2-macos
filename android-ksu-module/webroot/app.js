@@ -150,6 +150,19 @@
     $("btn-flash-img").disabled = !canWrite;
     $("btn-schedule-shrink").disabled = !(canWrite && d.flash_state && d.flash_state.verified && d.metadata_free_bytes >= 1048576);
 
+    var manualBanner = $("manual-switch-banner");
+    var manualResult = d.last_shrink_result && d.last_shrink_result.status === "receipt_ready_manual_switch";
+    if (manualResult) {
+      var manualMsg = d.last_shrink_result.message || "缩容校验凭证已保存，但 boot HAL 当时未就绪，未能自动切槽。";
+      var manualMeta = [];
+      if (d.last_shrink_result.receipt_path) manualMeta.push("Receipt: " + d.last_shrink_result.receipt_path);
+      if (d.last_shrink_result.rc !== undefined) manualMeta.push("HAL rc=" + d.last_shrink_result.rc);
+      $("manual-switch-text").textContent = "需要手动切槽：" + manualMsg + (manualMeta.length ? "（" + manualMeta.join("，") + "）" : "") + "。点击下方按钮将执行完整的目标槽位引导链与 ANDROID! 头校验后切槽重启。";
+      manualBanner.classList.remove("hidden");
+    } else {
+      manualBanner.classList.add("hidden");
+    }
+
     var shrinkLines = [];
     if (d.pending_shrink) shrinkLines.push("当前存在已预约任务（将在下次重启早期执行一次）:\n" + JSON.stringify(d.pending_shrink, null, 2));
     if (d.last_shrink_result) shrinkLines.push("上次 post-fs-data 执行结果:\n" + JSON.stringify(d.last_shrink_result, null, 2));
@@ -293,16 +306,24 @@
     }
   });
 
-  $("btn-switch-macos").addEventListener("click", async function () {
-    if (!window.confirm("确认校验另一槽位引导链并切换重启？")) return;
+  async function switchToMacos(statusEl) {
+    if (!window.confirm("确认校验另一槽位引导链及 ANDROID! 启动头并切换重启？")) return;
     try {
       var res = await runCtl(["switch-macos", "--reboot"]);
-      $("switch-status").className = "status-box " + (res.ok ? "ok" : "bad");
-      $("switch-status").textContent = JSON.stringify(res, null, 2);
+      statusEl.className = "status-box " + (res.ok ? "ok" : "bad");
+      statusEl.textContent = JSON.stringify(res, null, 2);
     } catch (e) {
-      $("switch-status").className = "status-box bad";
-      $("switch-status").textContent = "切槽失败: " + e.message;
+      statusEl.className = "status-box bad";
+      statusEl.textContent = "切槽失败: " + e.message;
     }
+  }
+
+  $("btn-manual-switch-installer").addEventListener("click", function () {
+    switchToMacos($("shrink-status"));
+  });
+
+  $("btn-switch-macos").addEventListener("click", function () {
+    switchToMacos($("switch-status"));
   });
 
   $("btn-export-logs").addEventListener("click", async function () {
