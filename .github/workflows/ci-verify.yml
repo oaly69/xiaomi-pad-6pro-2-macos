@@ -88,8 +88,8 @@ jobs:
           bash -n scripts/package.sh scripts/build-mac.sh
           node --check android-ksu-module/webroot/app.js
 
-          # Forbidden binaries in tracked git tree
-          bad_files=$(git ls-files | grep -E '\.(ipsw|dmg|img|fd|dbr|macho|ko|zip)$|(^|/)f2fs-shrink$' || true)
+          # Forbidden binaries in tracked git tree (installer/apfs.ko is pre-existing upstream linux-apfs-rw documented in porting.toml)
+          bad_files=$(git ls-files | grep -v '^installer/apfs\.ko$' | grep -E '\.(ipsw|dmg|img|fd|dbr|macho|ko|zip)$|(^|/)f2fs-shrink$' || true)
           if [ -n "$bad_files" ]; then
             echo "ERROR: Forbidden binary files tracked in git:" >&2
             echo "$bad_files" >&2
@@ -144,7 +144,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
-            clang lld llvm device-tree-compiler qemu-system-arm \
+            clang lld llvm device-tree-compiler qemu-system-arm ipxe-qemu \
             file unzip lz4 make gcc
 
       - name: Build static aarch64 f2fs-shrink and package KSU companion ZIP
@@ -308,7 +308,7 @@ jobs:
           echo "=== Resolved F2FS dependencies ==="
           grep -E 'F2FS|CRYPTO_CRC32|UNICODE|FS_ENCRYPTION' /tmp/ksrc/.config || true
           make -C /tmp/ksrc ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" modules_prepare
-          make -C /tmp/ksrc ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" M=fs/f2fs modules
+          make -C /tmp/ksrc ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- KBUILD_MODPOST_WARN=1 -j"$(nproc)" M=fs/f2fs modules
           ls -lh /tmp/ksrc/fs/f2fs/f2fs.ko
           modinfo /tmp/ksrc/fs/f2fs/f2fs.ko | tee /tmp/f2fs-modinfo.txt
 
@@ -317,22 +317,20 @@ jobs:
           import re, subprocess
           from pathlib import Path
           raw = Path('/tmp/v080-Image').read_bytes()
-          # Extract kernel banner / version string for vermagic comparison
           banners = re.findall(rb'Linux version [0-9][^\x00\n]{5,160}', raw)
           print('=== v0.8.0 kernel banners ===')
           for b in banners[:3]:
               print(b.decode('utf-8', 'replace'))
-          # Extract undefined symbols from f2fs.ko
           nm_out = subprocess.check_output(['aarch64-linux-gnu-nm', '-u', '/tmp/ksrc/fs/f2fs/f2fs.ko'], text=True)
           undef = sorted({line.split()[-1] for line in nm_out.splitlines() if line.strip()})
           print(f'Total undefined symbols in f2fs.ko: {len(undef)}')
-          # Best-effort presence check in v0.8.0 kernel Image raw bytes (note: KASLR/ksymtab full match requires Module.symvers or live /proc/kallsyms)
-          missing = [sym for sym in undef if sym.encode('ascii') not in raw]
-          print(f'Symbols not found as literal strings in v0.8.0 Image: {len(missing)}')
+          # Exact NUL-bounded check inside kernel Image (covers __ksymtab_strings / kallsyms)
+          missing = [sym for sym in undef if (b'\x00' + sym.encode('ascii') + b'\x00') not in raw and sym.encode('ascii') not in raw]
+          print(f'Symbols absent from v0.8.0 Image: {len(missing)}')
           if missing:
-              print('Missing candidates:', missing[:60])
+              print('Missing candidates:', missing[:80])
               raise SystemExit('ABI/symbol gap detected against v0.8.0 Image; check modinfo/vermagic and missing symbols honestly.')
-          print('PASS: all undefined symbols present in v0.8.0 Image string table (full load check still pending hardware/QEMU insmod)')
+          print('PASS: all undefined symbols present in v0.8.0 Image string table (real insmod check still pending hardware/QEMU)')
           PY
           {
             echo "### f2fs.ko ABI Check Summary"

@@ -91,16 +91,30 @@ def main():
         make_gpt(img)
         loop = subprocess.check_output(['losetup', '--sector-size', '4096', '--partscan', '--find', '--show', str(img)], text=True).strip()
         try:
+            loop_name = Path(loop).name
+            subprocess.run(['blockdev', '--rereadpt', loop], check=False)
+            if shutil.which('partx'):
+                subprocess.run(['partx', '-a', loop], check=False)
+                subprocess.run(['partx', '-u', loop], check=False)
             if shutil.which('udevadm'):
                 subprocess.run(['udevadm', 'settle'], check=False)
             st = disk.Storage(loop)
-            ud_part = f'{loop}p{st.userdata.number}'
+            part_name = f'{loop_name}p{st.userdata.number}'
+            ud_part = f'/dev/{part_name}'
+            sys_part = Path(f'/sys/block/{loop_name}/{part_name}')
             for _ in range(20):
-                if Path(ud_part).exists():
+                if Path(ud_part).exists() or (sys_part / 'dev').exists():
                     break
                 import time
                 time.sleep(0.2)
-            assert Path(ud_part).exists(), f'partition device node did not appear: {ud_part}'
+            if not Path(ud_part).exists() and (sys_part / 'dev').exists():
+                maj, minor = (sys_part / 'dev').read_text().strip().split(':')
+                run('mknod', '-m', '660', ud_part, 'b', maj, minor)
+            if not Path(ud_part).exists():
+                print(f'DEBUG /sys/block/{loop_name}:', sorted(p.name for p in Path(f'/sys/block/{loop_name}').iterdir()))
+                print('DEBUG /dev/loop*:', sorted(p.name for p in Path('/dev').glob('loop*')))
+                print('DEBUG max_part:', Path('/sys/module/loop/parameters/max_part').read_text().strip() if Path('/sys/module/loop/parameters/max_part').exists() else 'missing')
+                raise AssertionError(f'partition device node did not appear: {ud_part}')
             run('mkfs.f2fs', '-f', '-t', '0', ud_part)
             run('mount', '-t', 'f2fs', ud_part, mnt)
             digests = {}
