@@ -49,7 +49,9 @@ SG_IO = 0x2285
 BSG_PROTOCOL_SCSI = 0
 BSG_SUB_PROTOCOL_SCSI_TRANSPORT = 1
 UPIU_TRANSACTION_QUERY_REQ = 0x16
+QUERY_FUNC_STD_READ = 0x01
 QUERY_FUNC_STD_WRITE = 0x81
+UPIU_QUERY_OPCODE_READ_ATTR = 0x03
 UPIU_QUERY_OPCODE_WRITE_ATTR = 0x04
 UFS_ATTR_BOOT_LUN_EN = 0x00
 
@@ -134,7 +136,18 @@ def _slot_disk_map(part_nodes):
     return result
 
 
-def switch_gpt_slots(target_suffix, part_nodes, *, preserve_slot_bootable=None, mark_target_successful=False, dry_run=False):
+def rollback_gpt_snapshots(written):
+    """Restore modified GPT tables and CRC32 headers in reverse order."""
+    errors = []
+    for table, old_entries in reversed(written):
+        try:
+            table.write(old_entries)
+        except Exception as exc:
+            errors.append(f'{table.path}: {exc}')
+    return errors
+
+
+def switch_gpt_slots(target_suffix, part_nodes, *, preserve_slot_bootable=None, mark_target_successful=False, dry_run=False, _written_out=None):
     """Atomically update GPT A/B attributes across all LUN disks containing _a/_b partitions.
 
     - Sets ACTIVE on `target_suffix`, clears ACTIVE on the opposite slot.
@@ -145,7 +158,6 @@ def switch_gpt_slots(target_suffix, part_nodes, *, preserve_slot_bootable=None, 
     disk_map = _slot_disk_map(part_nodes)
     need(disk_map, 'no A/B partition disks discovered')
 
-    snapshots = []
     planned = []
     for disk_path, bases in disk_map.items():
         table = disk.Table(disk_path)
@@ -182,7 +194,6 @@ def switch_gpt_slots(target_suffix, part_nodes, *, preserve_slot_bootable=None, 
                     cur = struct.unpack_from('<Q', entries, 128 * p.index + 48)[0]
                     need(not (cur & UNBOOTABLE), f'refusing to leave preserved slot partition {p.name} unbootable')
         if changed:
-            snapshots.append((table, table.entries))
             planned.append((table, bytes(entries), updated_parts))
 
     if dry_run:
@@ -200,12 +211,10 @@ def switch_gpt_slots(target_suffix, part_nodes, *, preserve_slot_bootable=None, 
             written.append((table, old_entries))
             report.append({'disk': table.path, 'changes': [{'part': n, 'old': hex(o), 'new': hex(w)} for n, o, w in changes]})
     except Exception:
-        for table, old_entries in reversed(written):
-            try:
-                table.write(old_entries)
-            except Exception:
-                pass
+        rollback_gpt_snapshots(written)
         raise
+    if _written_out is not None:
+        _written_out.extend(written)
     return report
 
 
@@ -232,25 +241,19 @@ def resolve_boot_lun_id(target_suffix, part_nodes):
     return None
 
 
-def set_ufs_boot_lun(target_suffix, part_nodes, *, bsg_dev='/dev/bsg/ufs-bsg0', dry_run=False, ioctl_fn=None):
-    """Switch UFS bBootLunEn attribute (0x01 <-> 0x02) via UFS BSG SG_IO query request."""
-    lun_id = resolve_boot_lun_id(target_suffix, part_nodes)
-    need(lun_id in (1, 2), f'cannot determine Boot LUN ID for xbl{target_suffix}')
-    if dry_run:
-        return {'bsg_dev': bsg_dev, 'target_slot': target_suffix, 'bBootLunEn': lun_id, 'dry_run': True}
-    # Build 32-byte UPIU query request header (bBootLunEn WRITE_ATTR).
+def _build_query_attr_upiu(query_func, opcode, attr_idn, value=0):
     upiu = bytearray(32)
     upiu[0] = UPIU_TRANSACTION_QUERY_REQ
     upiu[1] = 0x00
-    upiu[5] = QUERY_FUNC_STD_WRITE
-    upiu[12] = UPIU_QUERY_OPCODE_WRITE_ATTR
-    upiu[13] = UFS_ATTR_BOOT_LUN_EN
-    struct.pack_into('>I', upiu, 20, lun_id)
-    if ioctl_fn is not None:
-        return ioctl_fn(bsg_dev, bytes(upiu), lun_id)
+    upiu[5] = query_func
+    upiu[12] = opcode
+    upiu[13] = attr_idn
+    struct.pack_into('>I', upiu, 20, value)
+    return bytes(upiu)
+
+
+def _ufs_bsg_query(bsg_dev, upiu, *, open_flags=os.O_RDWR):
     need(Path(bsg_dev).exists(), f'UFS BSG device missing: {bsg_dev}')
-    resp = bytearray(32)
-    sense = bytearray(96)
 
     class SgIoV4(ctypes.Structure):
         _fields_ = [
@@ -292,7 +295,7 @@ def set_ufs_boot_lun(target_suffix, part_nodes, *, bsg_dev='/dev/bsg/ufs-bsg0', 
     # struct ufs_bsg_request: msgcode(u32 = UPIU_TRANSACTION_QUERY_REQ = 0x16) + 32-byte utp_upiu_req
     req_buf = (ctypes.c_char * (4 + len(upiu))).from_buffer_copy(struct.pack('<I', UPIU_TRANSACTION_QUERY_REQ) + bytes(upiu))
     # struct ufs_bsg_reply: int result (4) + u32 reply_payload_rcv_len (4) + 32-byte utp_upiu_rsp
-    rsp_buf = (ctypes.c_char * (8 + len(resp))).from_buffer(bytearray(8 + len(resp)))
+    rsp_buf = (ctypes.c_char * 40).from_buffer(bytearray(40))
     hdr = SgIoV4()
     hdr.guard = ord('Q')
     hdr.protocol = BSG_PROTOCOL_SCSI
@@ -302,7 +305,7 @@ def set_ufs_boot_lun(target_suffix, part_nodes, *, bsg_dev='/dev/bsg/ufs-bsg0', 
     hdr.max_response_len = len(rsp_buf)
     hdr.response = ctypes.addressof(rsp_buf)
     hdr.timeout = 5000
-    fd = os.open(bsg_dev, os.O_RDWR)
+    fd = os.open(bsg_dev, open_flags)
     try:
         fcntl.ioctl(fd, SG_IO, hdr)
     finally:
@@ -310,9 +313,40 @@ def set_ufs_boot_lun(target_suffix, part_nodes, *, bsg_dev='/dev/bsg/ufs-bsg0', 
     rsp_bytes = bytes(rsp_buf)
     bsg_result = struct.unpack_from('<i', rsp_bytes, 0)[0]
     upiu_rsp_code = rsp_bytes[8 + 6]
-    need(hdr.driver_status == 0 and hdr.device_status == 0 and hdr.transport_status == 0 and bsg_result == 0 and upiu_rsp_code == 0,
-         f'UFS BSG bBootLunEn write failed (drv={hdr.driver_status}, dev={hdr.device_status}, tr={hdr.transport_status}, res={bsg_result}, upiu={upiu_rsp_code})')
-    return {'bsg_dev': bsg_dev, 'target_slot': target_suffix, 'bBootLunEn': lun_id, 'response': rsp_bytes.hex()}
+    need(
+        hdr.driver_status == 0 and hdr.device_status == 0 and hdr.transport_status == 0 and bsg_result == 0 and upiu_rsp_code == 0,
+        f'UFS BSG query failed (drv={hdr.driver_status}, dev={hdr.device_status}, tr={hdr.transport_status}, res={bsg_result}, upiu={upiu_rsp_code})',
+    )
+    rsp_val = struct.unpack_from('>I', rsp_bytes, 8 + 20)[0]
+    return rsp_val, rsp_bytes.hex()
+
+
+def read_ufs_boot_lun(*, bsg_dev='/dev/bsg/ufs-bsg0', dry_run=False, read_ioctl_fn=None):
+    """Read and validate UFS bBootLunEn attribute (0x01=Boot LUN A/sdb, 0x02=Boot LUN B/sdc) without writing."""
+    if dry_run:
+        return {'bsg_dev': bsg_dev, 'bBootLunEn': None, 'dry_run': True}
+    upiu = _build_query_attr_upiu(QUERY_FUNC_STD_READ, UPIU_QUERY_OPCODE_READ_ATTR, UFS_ATTR_BOOT_LUN_EN, 0)
+    if read_ioctl_fn is not None:
+        raw = read_ioctl_fn(bsg_dev, upiu)
+        val = int(raw['bBootLunEn']) if isinstance(raw, dict) else int(raw)
+        resp_hex = raw.get('response', '') if isinstance(raw, dict) else ''
+    else:
+        val, resp_hex = _ufs_bsg_query(bsg_dev, upiu, open_flags=os.O_RDWR)
+    need(val in (1, 2), f'读取到异常的 UFS bBootLunEn={val}（预期 1 或 2），拒绝修改 GPT')
+    return {'bsg_dev': bsg_dev, 'bBootLunEn': val, 'response': resp_hex}
+
+
+def set_ufs_boot_lun(target_suffix, part_nodes, *, bsg_dev='/dev/bsg/ufs-bsg0', dry_run=False, ioctl_fn=None):
+    """Switch UFS bBootLunEn attribute (0x01 <-> 0x02) via UFS BSG SG_IO query request."""
+    lun_id = resolve_boot_lun_id(target_suffix, part_nodes)
+    need(lun_id in (1, 2), f'cannot determine Boot LUN ID for xbl{target_suffix}')
+    if dry_run:
+        return {'bsg_dev': bsg_dev, 'target_slot': target_suffix, 'bBootLunEn': lun_id, 'dry_run': True}
+    upiu = _build_query_attr_upiu(QUERY_FUNC_STD_WRITE, UPIU_QUERY_OPCODE_WRITE_ATTR, UFS_ATTR_BOOT_LUN_EN, lun_id)
+    if ioctl_fn is not None:
+        return ioctl_fn(bsg_dev, upiu, lun_id)
+    _, rsp_hex = _ufs_bsg_query(bsg_dev, upiu, open_flags=os.O_RDWR)
+    return {'bsg_dev': bsg_dev, 'target_slot': target_suffix, 'bBootLunEn': lun_id, 'response': rsp_hex}
 
 
 def switch_to_slot(
@@ -325,21 +359,44 @@ def switch_to_slot(
     policy=None,
     dry_run=False,
     ioctl_fn=None,
+    read_ioctl_fn=None,
 ):
-    """Full safe slot switch sequence: boot-chain gate -> multi-LUN GPT update -> UFS bBootLunEn switch."""
+    """Safe slot switch with strict ordering and rollback:
+    1. Validate target slot boot chain integrity.
+    2. READ_ATTR check current UFS bBootLunEn BEFORE modifying any GPT.
+    3. Snapshot & update multi-LUN GPT A/B attributes (never marking Android UNBOOTABLE).
+    4. WRITE_ATTR new bBootLunEn; if it fails, immediately roll back all modified GPT entries and CRC32."""
     chain = verify_boot_chain(target_suffix, part_nodes, policy=policy)
+    has_xbl = f'xbl{target_suffix}' in part_nodes
+    prev_lun = None
+    if has_xbl and not dry_run:
+        if read_ioctl_fn is not None or ioctl_fn is None:
+            prev_lun = read_ufs_boot_lun(bsg_dev=bsg_dev, dry_run=False, read_ioctl_fn=read_ioctl_fn)
     preserve = preserve_android_suffix or target_suffix
+    written_snapshots = []
     gpt_report = switch_gpt_slots(
         target_suffix,
         part_nodes,
         preserve_slot_bootable=preserve,
         mark_target_successful=mark_target_successful,
         dry_run=dry_run,
+        _written_out=written_snapshots,
     )
     lun_report = None
-    if f'xbl{target_suffix}' in part_nodes:
-        lun_report = set_ufs_boot_lun(target_suffix, part_nodes, bsg_dev=bsg_dev, dry_run=dry_run, ioctl_fn=ioctl_fn)
-    return {'target_slot': target_suffix, 'boot_chain': chain, 'gpt': gpt_report, 'ufs_boot_lun': lun_report}
+    if has_xbl:
+        try:
+            lun_report = set_ufs_boot_lun(target_suffix, part_nodes, bsg_dev=bsg_dev, dry_run=dry_run, ioctl_fn=ioctl_fn)
+        except Exception as exc:
+            rb_errors = rollback_gpt_snapshots(written_snapshots) if not dry_run else []
+            suffix = f'；警告：回滚过程中出现错误 {rb_errors}' if rb_errors else '（已回滚全部修改的 GPT 属性与 CRC32）'
+            raise Refused(f'WRITE_ATTR bBootLunEn 失败，中止切槽{suffix}: {exc}') from exc
+    return {
+        'target_slot': target_suffix,
+        'boot_chain': chain,
+        'previous_boot_lun': prev_lun,
+        'gpt': gpt_report,
+        'ufs_boot_lun': lun_report,
+    }
 
 
 def _reboot_now():
@@ -351,10 +408,17 @@ def _reboot_now():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--to-android', action='store_true', help='switch to the inactive (original Android) slot safely')
+    parser.add_argument('--read-boot-lun', action='store_true', help='read-only query of UFS bBootLunEn via /dev/bsg/ufs-bsg0')
     parser.add_argument('--slot', choices=('_a', '_b'), help='explicit target slot suffix')
+    parser.add_argument('--bsg-dev', default='/dev/bsg/ufs-bsg0')
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--reboot', action='store_true')
     args = parser.parse_args()
+
+    if args.read_boot_lun:
+        info = read_ufs_boot_lun(bsg_dev=args.bsg_dev, dry_run=args.dry_run)
+        print(json.dumps(info, ensure_ascii=False, indent=2), flush=True)
+        return
 
     part_nodes = disk.nodes()
     if args.slot:
@@ -364,9 +428,9 @@ def main():
         words = dict(item.split('=', 1) for item in cmdline.split() if '=' in item)
         _, target = disk.detect_slots(part_nodes, words)
     else:
-        parser.error('specify --to-android or --slot _a|_b')
+        parser.error('specify --to-android, --slot _a|_b, or --read-boot-lun')
 
-    result = switch_to_slot(target, part_nodes, preserve_android_suffix=target, dry_run=args.dry_run)
+    result = switch_to_slot(target, part_nodes, preserve_android_suffix=target, bsg_dev=args.bsg_dev, dry_run=args.dry_run)
     print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
     if args.reboot and not args.dry_run:
         _reboot_now()

@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+  <title>UniXNU 双系统伴侣 · 小米平板 6 Pro</title>
+  <link rel="stylesheet" href="./app.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>UniXNU 双系统伴侣</h1>
+      <p class="subtitle">Xiaomi Pad 6 Pro (liuqin · 8GB/128GB · 天马屏 m81_36_02_0a · touch-fw=1)</p>
+    </div>
+    <button id="btn-refresh" class="btn ghost">重新体检</button>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-tab="preflight">1. 环境体检</button>
+    <button class="tab" data-tab="backup">2. 强制备份</button>
+    <button class="tab" data-tab="flash">3. 刷写安装器</button>
+    <button class="tab" data-tab="shrink">4. 模式 2 缩容</button>
+    <button class="tab" data-tab="switch">5. 互切与日志</button>
+  </nav>
+
+  <main class="container">
+    <div id="env-banner" class="banner warn hidden"></div>
+    <div id="toast" class="toast hidden"></div>
+
+    <!-- 1. 只读环境体检 -->
+    <section id="tab-preflight" class="panel active">
+      <div class="card">
+        <h2>硬件与安全门禁总览（只读）</h2>
+        <div id="preflight-grid" class="grid"></div>
+        <div id="gate-summary" class="status-box"></div>
+      </div>
+
+      <div class="card">
+        <h2>A/B 槽位与 Boot HAL 状态</h2>
+        <div id="slot-grid" class="grid"></div>
+        <p class="hint">注：android.hardware.boot@1.2 的 bootctl stdout 为空，脚本按退出码判定：<code>rc=0</code> 为真、<code>rc=70</code> 或 <code>1</code> 为假、其他码判 HAL 异常。</p>
+      </div>
+
+      <div class="card">
+        <h2>空闲槽位引导链完整性（15 必选 + 2 可选）</h2>
+        <div id="chain-box" class="status-box"></div>
+      </div>
+
+      <div class="card">
+        <h2>零写入诊断工具</h2>
+        <div class="row wrap">
+          <button id="btn-probe-f2fs" class="btn secondary">F2FS 只读探测</button>
+          <button id="btn-probe-bootlun" class="btn secondary">UFS bBootLunEn 只读检测</button>
+        </div>
+        <pre id="diag-output" class="console">点击上方按钮执行零写入只读诊断…</pre>
+      </div>
+    </section>
+
+    <!-- 2. 强制备份 -->
+    <section id="tab-backup" class="panel">
+      <div class="card">
+        <h2>强制分区与 GPT 备份</h2>
+        <p class="desc">
+          一键备份至 <code>/sdcard/UniXNU_Backup/&lt;UTC时间戳&gt;/</code>，必选包含：
+          <code>boot_a</code>、<code>boot_b</code>、<code>tz_a</code>、<code>tz_b</code>、<code>dtbo_a</code>、<code>vendor_boot_a</code>
+          （同时尝试备份 <code>dtbo_b</code>、<code>vendor_boot_b</code>、<code>vbmeta_a</code>、<code>vbmeta_b</code>），
+          以及 <code>sda..sdf</code> 头尾各 1 MiB GPT 二进制快照与 <code>sgdisk --print</code> / <code>--backup</code>，生成 <code>SHA256SUMS</code> 与 <code>backup-manifest.json</code>。
+        </p>
+        <div class="banner warn">未完成有效备份前，「刷写安装器」与「预约模式 2 在线缩容」按钮保持禁用锁定。</div>
+        <div class="row">
+          <button id="btn-backup" class="btn primary">一键执行强制备份</button>
+        </div>
+        <div id="backup-status" class="status-box"></div>
+      </div>
+    </section>
+
+    <!-- 3. 无电脑安全刷写安装器 -->
+    <section id="tab-flash" class="panel">
+      <div class="card">
+        <h2>安全刷写 installer.img 至空闲槽位</h2>
+        <p class="desc">
+          严格禁止写入当前活动槽位（SLOT_ACTIVE），仅写入另一侧空闲槽位 <code>boot_${SLOT_INACTIVE}</code> 并执行等长读回 SHA-256 校验。
+          切换启动槽位时<strong>严禁提前调用 mark-boot-successful</strong>，完整保留高通/小米 ABL 自动重试回退窗口。
+        </p>
+        <div class="banner danger">
+          救砖备胎提醒：若首启进入 installer.img 异常且未触发自动回退，需要另一台支持 USB-C OTG Fastboot 的手机切回原槽位。
+        </div>
+        <label class="field">
+          <span>本地 installer.img 路径</span>
+          <input id="input-img-path" type="text" placeholder="/sdcard/Download/installer.img" value="/sdcard/Download/installer.img">
+        </label>
+        <label class="field">
+          <span>预期 SHA-256（可选；留空自动读取同目录 SHA256SUMS）</span>
+          <input id="input-img-sha" type="text" placeholder="留空则匹配同目录 SHA256SUMS">
+        </label>
+        <div class="row wrap">
+          <button id="btn-verify-img" class="btn secondary">仅校验镜像</button>
+          <button id="btn-flash-img" class="btn primary" disabled>写入空闲槽位并校验</button>
+        </div>
+        <div id="flash-status" class="status-box"></div>
+      </div>
+    </section>
+
+    <!-- 4. 模式 2 早期安全缩容预约 -->
+    <section id="tab-shrink" class="panel">
+      <div class="card">
+        <h2>模式 2：post-fs-data 在线安全缩容预约</h2>
+        <p class="desc">
+          适用于原厂 <code>wrappedkey_v0</code> 加密态 userdata。预约后仅在下一次重启早期运行一次：
+          先执行 <strong>Disarm-Before-Run</strong>（原子移走 <code>pending_shrink.json</code>），
+          遇任何异常或非零返回码均执行 <strong>Fail-Open</strong>（不生成 Receipt、不切槽、直接正常进 MIUI 14）。
+        </p>
+        <div class="slider-wrap">
+          <div class="row between">
+            <span>macOS <code>unixnu</code> 分区大小</span>
+            <strong id="shrink-val-label">40 GiB</strong>
+          </div>
+          <input id="shrink-slider" type="range" min="32" max="50" step="1" value="40">
+          <div id="shrink-breakdown" class="status-box"></div>
+        </div>
+        <div class="row wrap">
+          <button id="btn-schedule-shrink" class="btn primary" disabled>预约下次重启在线缩容</button>
+          <button id="btn-cancel-shrink" class="btn danger">取消预约</button>
+        </div>
+        <div id="shrink-status" class="status-box"></div>
+      </div>
+    </section>
+
+    <!-- 5. 双系统互切与日志 -->
+    <section id="tab-switch" class="panel">
+      <div class="card">
+        <h2>日常双系统切换</h2>
+        <p class="desc">切换前会再次校验另一槽位 15 项必选引导链及 <code>ANDROID!</code> 启动头，且不提前标记 successful。</p>
+        <div class="row wrap">
+          <button id="btn-switch-macos" class="btn primary">重启进入 macOS / 安装器（另一槽位）</button>
+          <button id="btn-export-logs" class="btn secondary">导出诊断日志至 /sdcard</button>
+        </div>
+        <div id="switch-status" class="status-box"></div>
+      </div>
+
+      <div class="card">
+        <h2>防 OTA 覆盖提醒</h2>
+        <div id="ota-box" class="status-box"></div>
+        <p class="desc">
+          MIUI 系统 OTA 更新可能会静默覆盖备用槽位或修改 GPT。建议在系统设置 → 我的设备 → MIUI 版本右上角关闭自动下载与自动更新，并在必要时通过 KernelSU/ADB 冻结 <code>com.android.updater</code>。
+        </p>
+      </div>
+    </section>
+  </main>
+
+  <script src="./app.js"></script>
+</body>
+</html>
