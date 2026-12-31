@@ -3,7 +3,7 @@
 ["board"]
 "name" = "liuqin"
 "soc" = "SM8475"
-"description" = "Xiaomi Pad 6 Pro (liuqin, SM8475, 12GB/256GB)"
+"description" = "Xiaomi Pad 6 Pro (liuqin, SM8475, 8GB/128GB, Tianma)"
 "kit" = "sheng"
 "soc_source" = "sm8475"
 "os_profile" = "macos-27.3-26C5035r"
@@ -13,11 +13,11 @@
 "page_size" = 16384
 
 ["userdata"]
-# Measured on this 12 GB + 256 GB tablet on 2026-12-25 (read-only, sysfs):
-#   logical_block_size = 4096; /dev/block/sda35 (userdata) start = 22,065,152 and size = 471,789,528 512-byte sectors
-#   = 241,556,238,336 bytes, first_lba = 0x2A1600, last_lba = 0x3ADF3FA.
+# Default 8 GB + 128 GB UFS LUN 0 userdata geometry (4096-byte logical sectors):
+#   first_lba = 2758144 (0x2A1600), last_lba = 30491642 (0x1D143FA) = 113,596,411,904 bytes.
+#   The 12 GB + 256 GB CSOT variant (last_lba = 61731834) lives in variants/12gb.toml.
 "first_lba" = 2758144
-"last_lba" = 61731834
+"last_lba" = 30491642
 "lba_bytes" = 4096
 
 ["kernel"]
@@ -82,7 +82,7 @@
 "MEMORY_PROTECTION" = "TRUE"
 "SHIP_MODE" = "FALSE"
 "BUILDID_STRING" = "liuqin-macos27"
-"LIUQIN_RAM_GB" = "12"
+"LIUQIN_RAM_GB" = "8"
 "SHENG_BOOT_GUARD" = "0"
 
 ["payload"]
@@ -121,7 +121,7 @@
   "offline-hid-home=1",
   "touch=4",
   "touch-hid=1",
-  "touch-fw=0",
+  "touch-fw=1",
   "buttons=1",
   "backlight=1",
   "cpufreq=4",
@@ -201,7 +201,7 @@
 # The liuqin SM8475/Adreno 730 port uses the reviewed metal2vulkan/Turnip backend; NativeMetal targets Adreno 740/750.
 "gpu_backend" = "m2v"
 "gpu_addon" = true
-"data_gib" = 200
+"data_gib" = 36
 "skip_setup" = false
 "data_seed_tool" = "scripts/make-macos-data-seed.py"
 "boot_shims" = true
@@ -222,10 +222,10 @@
 
 ["payload"."adt"]
 "chip_id" = "6050"
-# 12 GB unit, in step with MemoryMapLib.c: DarwinBoot makes the whole high bank (0x800000000..0xA80000000) the kernel's window, and the
-# kernel adopts the free memory of the low bank through the outside table. Every page of it is tried before it is used. Boot argument
-# memory-outside=0 leaves the low bank alone, as it was up to start 25.
-"owned_memory_size" = "0x180000000"
+# 8 GB unit default, in step with MemoryMapLib.c: DarwinBoot allocates the 4 GiB contiguous kernel window in DRAM High Main
+# (0x840000000..0x97FF00000), reserving 0x837400000..0x840000000 for HyperOS/MIUI firmware carveouts, and adopts the remaining
+# high DRAM below 0x837400000 through the outside table. The 12 GB variant (0x180000000) lives in variants/12gb.toml.
+"owned_memory_size" = "0x100000000"
 "owned_memory_excluded_ranges" = 64
 "loader_inputs" = true
 "owned_memory_outside_ranges" = 64

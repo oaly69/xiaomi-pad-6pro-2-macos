@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Static preflight checks for the liuqin UEFI overlay, DTB, memory map and source inputs."""
+import argparse
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tomllib
 
@@ -32,10 +34,28 @@ def cells(node, prop):
     return [int(word, 16) for word in result.stdout.split()]
 
 
+def parse_dts_reservations(dts_path):
+    """Fallback parser for /reserved-memory in dts/liuqin.dts when dtc/DTB is absent (--repo-only)."""
+    found = []
+    if not dts_path.is_file():
+        return found
+    text = dts_path.read_text()
+    for m in re.finditer(r'([A-Za-z0-9_]+)\s*:\s*([A-Za-z0-9_@-]+)\s*\{[^}]*?reg\s*=\s*<\s*(0x[0-9a-fA-F]+)\s+(0x[0-9a-fA-F]+)\s+(0x[0-9a-fA-F]+)\s+(0x[0-9a-fA-F]+)\s*>', text, re.S):
+        base = (int(m.group(3), 16) << 32) | int(m.group(4), 16)
+        size = (int(m.group(5), 16) << 32) | int(m.group(6), 16)
+        found.append((m.group(2), base, size))
+    return found
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--repo-only', action='store_true',
+                        help='validate against in-tree firmware/ and dts/ without requiring an external uefi-sheng checkout')
+    args = parser.parse_args()
+
     errors = []
     reservations = []
-    if DTB.is_file():
+    if DTB.is_file() and shutil.which('fdtget'):
         nodes = subprocess.check_output(['fdtget', '-l', str(DTB), '/reserved-memory'], text=True).split()
         for node in nodes:
             values = cells('/reserved-memory/' + node, 'reg')
@@ -51,14 +71,22 @@ def main():
                 status = subprocess.run(['fdtget', '-d', 'okay', str(DTB), path, 'status'], capture_output=True, text=True).stdout.strip()
                 if status == 'okay' and cells(path, 'unixnu,adt-name') and cells(path, 'interrupts'):
                     errors.append(f'exported node has an interrupts property: {path}')
+    elif args.repo_only:
+        reservations = parse_dts_reservations(DEVICE / 'dts/liuqin.dts')
+        if not reservations:
+            errors.append('failed to parse reserved-memory from dts/liuqin.dts')
     else:
         errors.append(f'missing DTB: {DTB}')
-    memory_source = (PLATFORM / 'Library/MemoryMapLib/MemoryMapLib.c').read_text()
+
+    platform_dir = PLATFORM if PLATFORM.is_dir() else (DEVICE / 'firmware/Platforms/Xiaomi/liuqinPkg' if args.repo_only else PLATFORM)
+    config_file = (UEFI / 'Resources/Configs/liuqin.toml') if (UEFI / 'Resources/Configs/liuqin.toml').is_file() else (
+        DEVICE / 'firmware/Resources/Configs/liuqin.toml' if args.repo_only else UEFI / 'Resources/Configs/liuqin.toml')
+    memory_source = (platform_dir / 'Library/MemoryMapLib/MemoryMapLib.c').read_text()
     rows = [(m.group(1), int(m.group(2), 16), int(m.group(3), 16), m.group(4))
             for m in re.finditer(r'\{"([^"]+)"\s*,\s*(0x[0-9a-fA-F]+),\s*(0x[0-9a-fA-F]+),([^}]+)\}', memory_source)]
     if not rows or len(rows) > 128:
         errors.append('empty memory map or descriptor capacity exceeded')
-    ram_gb = str(BOARD.get('firmware', {}).get('defines', {}).get('LIUQIN_RAM_GB', '12'))
+    ram_gb = str(BOARD.get('firmware', {}).get('defines', {}).get('LIUQIN_RAM_GB', '8'))
     required = reservations.copy()
     if ram_gb == '8':
         # DarwinFlush took a synchronous external abort here on an 8 GB + 128 GB CSOT tablet.
@@ -91,11 +119,11 @@ def main():
             if max(base, other_base) < min(base + size, other_base + other_size):
                 errors.append(f'overlapping intervals: {name}, {other}')
 
-    config = tomllib.loads((UEFI / 'Resources/Configs/liuqin.toml').read_text())
+    config = tomllib.loads(config_file.read_text())
     fd = config['uefi_fd']
     if not any(n == 'UEFI FD' and a == fd['base'] and s == fd['size'] for n, a, s, _ in rows):
         errors.append('FD configuration does not match memory descriptor')
-    dsc = (PLATFORM / 'liuqin.dsc').read_text()
+    dsc = (platform_dir / 'liuqin.dsc').read_text()
     stack = re.search(r'PcdCPUCoresStackBase\|(0x[0-9a-fA-F]+)', dsc)
     if not stack or not any(n == 'UEFI Stack' and a == int(stack.group(1), 16) for n, a, _, _ in rows):
         errors.append('stack configuration does not match memory descriptor')

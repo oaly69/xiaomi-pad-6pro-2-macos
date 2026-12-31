@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Select and materialise the optional liuqin hardware variant at build time.
+"""Select, validate, and materialise the liuqin hardware profile at build or preflight time.
 
-The repository's default board.toml is the 12 GB + 256 GB CSOT tablet. The
-8 GB + 128 GB Tianma tablet differs in its memory map, userdata geometry,
-kernel touch-fw argument and payload ADT window; `LIUQIN_RAM_GB=8` selects it.
-`--prepare DIR` writes a device-tree overlay (symlinks plus the variant board
-and MemoryMapLib.c) that can be passed to `unixnu -D` without changing the
-tracked default configuration. In an installer.img only the memory comes from
-here: the installer finds the panel and the storage on the tablet itself.
+This repository defaults to the 8 GB + 128 GB Tianma (`m81_36_02_0a`, `touch-fw=1`)
+lossless dual-system profile (`board.toml` + `variants/8gb.toml`). The 12 GB + 256 GB
+CSOT (`m81_42_02_0b`, `touch-fw=0`) reference profile lives in `variants/12gb.toml`
+and `variants/12gb/MemoryMapLib.c` and is selected with `LIUQIN_RAM_GB=12` (`--ram 12gb`).
+
+Also provides `validate_hardware_gate()` so build workflows, the installer, and test
+harnesses enforce hard anti-misflash checks (blocking 12 GB parameters on 8 GB
+hardware or CSOT `m81_42_02_0b` panels on Tianma `touch-fw=1` locked builds).
 """
 import argparse
 import json
@@ -18,17 +19,101 @@ import tomllib
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-VARIANTS = {'8': 'variants/8gb.toml'}
+VARIANTS = {'8': 'variants/8gb.toml', '12': 'variants/12gb.toml'}
+MEMORY_MAPS = {'8': 'variants/8gb/MemoryMapLib.c', '12': 'variants/12gb/MemoryMapLib.c'}
 MEMORY_MAP = 'firmware/Platforms/Xiaomi/liuqinPkg/Library/MemoryMapLib/MemoryMapLib.c'
+GATE_CONFIG = 'configs/liuqin_8g_tianma_lossless.toml'
+
+PANEL_TO_TOUCH_FW = {
+    'm81_42_02_0b': 0,  # CSOT
+    'm81_36_02_0a': 1,  # Tianma
+}
 
 
-def ram(ram=None):
-    value = str(ram if ram is not None else os.environ.get('LIUQIN_RAM_GB', '12')).strip().lower()
+class HardwareGateError(ValueError):
+    """Raised when target hardware or build parameters violate anti-misflash rules."""
+
+
+def ram(ram_value=None):
+    value = str(ram_value if ram_value is not None else os.environ.get('LIUQIN_RAM_GB', '8')).strip().lower()
     if value.endswith('gb'):
         value = value[:-2]
-    if value not in ('12', '8'):
-        raise SystemExit(f"liuqin variant: LIUQIN_RAM_GB must be 12 or 8, got {value!r}")
+    if value not in ('8', '12'):
+        raise SystemExit(f"liuqin variant: LIUQIN_RAM_GB must be 8 or 12, got {value!r}")
     return value
+
+
+def touch_fw_value(touch_fw=None):
+    raw = touch_fw if touch_fw is not None else os.environ.get('LIUQIN_TOUCH_FW')
+    if raw is None or str(raw).strip() == '':
+        return None
+    val = str(raw).strip()
+    if val not in ('0', '1'):
+        raise SystemExit(f"liuqin variant: touch_fw must be 0 or 1, got {raw!r}")
+    return int(val)
+
+
+def data_gib_value(data_gib=None):
+    raw = data_gib if data_gib is not None else os.environ.get('LIUQIN_DATA_GIB')
+    if raw is None or str(raw).strip() == '':
+        return None
+    try:
+        val = int(str(raw).strip())
+    except ValueError as exc:
+        raise SystemExit(f"liuqin variant: data_gib must be an integer, got {raw!r}") from exc
+    if val < 12 or val > 480:
+        raise SystemExit(f"liuqin variant: data_gib must be between 12 and 480, got {val}")
+    return val
+
+
+def load_gate_policy(repo=REPO):
+    return tomllib.loads((Path(repo) / GATE_CONFIG).read_text())
+
+
+def validate_hardware_gate(
+    *,
+    device='liuqin',
+    detected_ram_gb=8,
+    detected_panel='m81_36_02_0a',
+    target_ram_gb=8,
+    target_touch_fw=1,
+    lock_tianma=True,
+    repo=REPO,
+):
+    """Hard-block mismatched device, RAM build parameters, or panel/touch-fw pairing."""
+    policy = load_gate_policy(repo)
+    hw = policy['hardware']
+    if device != hw['device']:
+        raise HardwareGateError(f"机型不匹配：检测到 {device!r}，仅允许 {hw['device']!r}")
+    try:
+        det_ram = int(str(detected_ram_gb).lower().removesuffix('gb'))
+        tgt_ram = int(str(target_ram_gb).lower().removesuffix('gb'))
+    except ValueError as exc:
+        raise HardwareGateError(f"非法内存参数: detected={detected_ram_gb!r}, target={target_ram_gb!r}") from exc
+    if det_ram not in (8, 12) or tgt_ram not in (8, 12):
+        raise HardwareGateError(f"不支持的内存规格: detected={det_ram}GB, target={tgt_ram}GB")
+    if det_ram != tgt_ram:
+        raise HardwareGateError(
+            f"内存参数误配硬拦截：当前设备为 {det_ram} GB，但目标配置/镜像为 {tgt_ram} GB（错刷高内存表会导致启动崩溃）"
+        )
+    panel_key = next((p for p in PANEL_TO_TOUCH_FW if p in (detected_panel or '')), '')
+    if not panel_key:
+        raise HardwareGateError(f"无法识别的屏幕面板 ID: {detected_panel!r}，拒绝刷入以避免触控反向")
+    if lock_tianma and (panel_key in hw.get('forbidden_panels', []) or panel_key != hw['panel_id']):
+        raise HardwareGateError(
+            f"面板防误刷硬拦截：检测到华星/非天马面板 {panel_key}，禁止刷入天马专版（touch-fw=1）构建"
+        )
+    expected_fw = PANEL_TO_TOUCH_FW[panel_key]
+    if int(target_touch_fw) != expected_fw:
+        raise HardwareGateError(
+            f"触控固件参数与面板冲突：面板 {panel_key} 必须使用 touch-fw={expected_fw}，禁止使用 touch-fw={target_touch_fw}"
+        )
+    return {
+        'device': device,
+        'ram_gb': det_ram,
+        'panel_id': panel_key,
+        'touch_fw': expected_fw,
+    }
 
 
 def _merge(destination, source):
@@ -39,37 +124,39 @@ def _merge(destination, source):
             destination[key] = value
 
 
-def board_for(repo=REPO, ram_gb=None):
-    """Return board.toml with the selected variant's values merged in."""
+def board_for(repo=REPO, ram_gb=None, touch_fw=None, data_gib=None):
+    """Return board.toml with the selected variant and explicit overrides merged in."""
+    repo = Path(repo)
     ram_gb = ram(ram_gb)
-    board = tomllib.loads((Path(repo) / 'board.toml').read_text())
-    if ram_gb == '12':
-        return board
-    override = tomllib.loads((Path(repo) / VARIANTS[ram_gb]).read_text())
+    tfw = touch_fw_value(touch_fw)
+    dgib = data_gib_value(data_gib)
+    board = tomllib.loads((repo / 'board.toml').read_text())
+    override = tomllib.loads((repo / VARIANTS[ram_gb]).read_text())
     variant = override.pop('variant', {})
     _merge(board, override)
-    if 'touch_fw' in variant:
-        wanted = f"touch-fw={int(variant['touch_fw'])}"
+    chosen_fw = tfw if tfw is not None else variant.get('touch_fw')
+    if chosen_fw is not None:
+        wanted = f"touch-fw={int(chosen_fw)}"
         arguments = board.get('payload', {}).get('kernel_args', [])
         replaced = [wanted if item.startswith('touch-fw=') else item for item in arguments]
         if replaced == arguments and wanted not in arguments:
             raise SystemExit('liuqin variant: board.toml has no touch-fw= argument to replace')
         board['payload']['kernel_args'] = replaced
+    if dgib is not None:
+        board.setdefault('payload', {}).setdefault('runtime', {})['data_gib'] = dgib
     return board
 
 
 def memory_map_path(repo=REPO, ram_gb=None):
     repo = Path(repo)
     ram_gb = ram(ram_gb)
-    if ram_gb == '8':
-        return repo / 'variants/8gb/MemoryMapLib.c'
-    return repo / MEMORY_MAP
+    return repo / MEMORY_MAPS[ram_gb]
 
 
-def touch_firmware_path(repo=REPO, ram_gb=None):
+def touch_firmware_path(repo=REPO, ram_gb=None, touch_fw=None):
     repo = Path(repo)
-    board = board_for(repo, ram_gb)
-    fw = next((a.split('=', 1)[1] for a in board['payload']['kernel_args'] if a.startswith('touch-fw=')), '0')
+    board = board_for(repo, ram_gb, touch_fw=touch_fw)
+    fw = next((a.split('=', 1)[1] for a in board['payload']['kernel_args'] if a.startswith('touch-fw=')), '1')
     return repo / 'firmware/novatek' / ('novatek_nt36532_m81_fw_tm.bin' if fw == '1' else 'novatek_nt36532_m81_fw_csot.bin')
 
 
@@ -131,11 +218,15 @@ def toml_text(board):
     return text
 
 
-def prepare(repo, ram_gb, destination):
-    """Create a device overlay for the selected variant and return its path."""
+def prepare(repo, ram_gb, destination, touch_fw=None, data_gib=None):
+    """Create a device overlay for the selected variant/overrides and return its path."""
     repo = Path(repo).resolve()
     ram_gb = ram(ram_gb)
-    if ram_gb == '12':
+    wanted_board = board_for(repo, ram_gb, touch_fw=touch_fw, data_gib=data_gib)
+    default_board = tomllib.loads((repo / 'board.toml').read_text())
+    wanted_map = memory_map_path(repo, ram_gb).read_text()
+    default_map = (repo / MEMORY_MAP).read_text()
+    if wanted_board == default_board and wanted_map == default_map:
         return repo
     destination = Path(destination).resolve()
     if destination.exists():
@@ -146,21 +237,15 @@ def prepare(repo, ram_gb, destination):
         if entry.name in skip:
             continue
         target = destination / entry.name
-        if entry.name == 'scripts':
+        if entry.name in ('scripts', 'firmware'):
             shutil.copytree(entry, target, ignore=shutil.ignore_patterns('__pycache__', '.DS_Store'))
-        elif entry.name == 'firmware':
-            shutil.copytree(entry, target, ignore=shutil.ignore_patterns('__pycache__', '.DS_Store'))
-        elif entry.is_dir():
-            target.symlink_to(entry.resolve())
-        elif entry.is_file():
+        elif entry.is_dir() or entry.is_file():
             target.symlink_to(entry.resolve())
     (destination / 'board.toml').unlink(missing_ok=True)
-    (destination / 'board.toml').write_text(toml_text(board_for(repo, ram_gb)))
+    (destination / 'board.toml').write_text(toml_text(wanted_board))
     (destination / 'unixnu.lock').unlink(missing_ok=True)
     shutil.copy2(repo / 'unixnu.lock', destination / 'unixnu.lock')
-    map_target = destination / MEMORY_MAP
-    map_target.write_text(memory_map_path(repo, ram_gb).read_text())
-    # Share downloaded firmware and Wi-Fi sources with the main checkout.
+    (destination / MEMORY_MAP).write_text(wanted_map)
     cache = destination / '.cache'
     cache.mkdir()
     for name in ('firmware', 'liuqin-wifi'):
@@ -169,17 +254,24 @@ def prepare(repo, ram_gb, destination):
         (cache / name).symlink_to(source)
     return destination
 
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--ram', help='RAM variant: 12 (default) or 8; defaults to LIUQIN_RAM_GB or 12')
+    parser.add_argument('--ram', help='RAM variant: 8 (default) or 12; defaults to LIUQIN_RAM_GB or 8')
+    parser.add_argument('--touch-fw', help='Touch firmware override: 1 (Tianma, default on 8GB) or 0 (CSOT)')
+    parser.add_argument('--data-gib', nargs='?', const='__QUERY__',
+                        help='macOS Data seed size in GiB (or omit value to query configured data_gib)')
+    parser.add_argument('--print-data-gib', action='store_true', dest='query_data_gib',
+                        help="print the selected variant's payload data size")
     parser.add_argument('--prepare', type=Path, metavar='DIR', help='write the variant device overlay and print its path')
-    parser.add_argument('--data-gib', action='store_true', help="print the variant's payload data size")
     args = parser.parse_args()
     ram_gb = ram(args.ram)
+    dgib_override = None if args.data_gib in (None, '__QUERY__') else args.data_gib
+    query = args.query_data_gib or args.data_gib == '__QUERY__'
     if args.prepare:
-        print(prepare(REPO, ram_gb, args.prepare))
-    elif args.data_gib:
-        print(board_for(REPO, ram_gb)['payload']['runtime']['data_gib'])
+        print(prepare(REPO, ram_gb, args.prepare, touch_fw=args.touch_fw, data_gib=dgib_override))
+    elif query:
+        print(board_for(REPO, ram_gb, touch_fw=args.touch_fw, data_gib=dgib_override)['payload']['runtime']['data_gib'])
     else:
         parser.error('choose --prepare DIR or --data-gib')
 

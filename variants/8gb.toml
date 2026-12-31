@@ -1,12 +1,11 @@
-# Optional 8 GB + 128 GB Tianma variant for liuqin. The default board.toml is
-# the 12 GB + 256 GB CSOT reference; scripts/liuqin_variant.py merges these
-# values into a temporary device tree when LIUQIN_RAM_GB=8 (or --ram 8gb).
+# Default 8 GB + 128 GB Tianma profile for liuqin (touch-fw=1, lossless dual-boot).
+# Kept explicit so --ram 8gb works identically regardless of board.toml overrides.
 
 ["variant"]
 "touch_fw" = 1
 
 ["board"]
-"description" = "Xiaomi Pad 6 Pro (liuqin, SM8475, 8GB/128GB)"
+"description" = "Xiaomi Pad 6 Pro (liuqin, SM8475, 8GB/128GB, Tianma)"
 
 ["userdata"]
 "last_lba" = 30491642
@@ -15,7 +14,7 @@
 "LIUQIN_RAM_GB" = "8"
 
 ["payload"."runtime"]
-"data_gib" = 80
+"data_gib" = 36
 
 ["payload"."adt"]
 "owned_memory_size" = "0x100000000"

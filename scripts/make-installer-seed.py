@@ -86,9 +86,9 @@ def main():
     parser.add_argument('os', type=Path)
     parser.add_argument('base', type=Path)
     parser.add_argument('output', type=Path)
-    parser.add_argument('--from', dest='first', type=int, default=24)
+    parser.add_argument('--from', dest='first', type=int, default=12)
     parser.add_argument('--to', dest='last', type=int, default=960)
-    parser.add_argument('--step', type=int, default=4)
+    parser.add_argument('--step', type=int, default=2)
     args = parser.parse_args()
     os.umask(0o022)
     sys.path[:0] = [str(args.core / 'scripts'), str(args.core / 'drivers/DarwinBoot/Test')]

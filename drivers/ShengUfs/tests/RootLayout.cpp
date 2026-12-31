@@ -71,21 +71,27 @@ int main(int argc,char **argv) {
   expect([]{memcpy(entries+128,entries,128);},false,0);
   expect([]{memcpy(entries+128,entries,128);put64(entries+40,100);put64(entries+128+32,101);},false,0);
   expect([]{failRead=true;},false,0);
-  // Beside a partition named "macos", "userdata" is Android's, in whichever order the two stand; without one nothing changes.
+  // Beside a partition named "unixnu" or "macos", "userdata" is Android's, in whichever order the two stand; without one nothing changes.
   auto partition=[](unsigned slot,const char *name,uint64_t from,uint64_t to){
     uint8_t *e=entries+slot*128;memset(e,0,128);e[0]=1;e[16]=uint8_t(3+slot);put64(e+32,from);put64(e+40,to);
     for(unsigned i=0;name[i];++i)e[56+2*i]=uint8_t(name[i]);
   };
-  for(unsigned macosSlot=0;macosSlot<2;++macosSlot) {
-    fixture();partition(1-macosSlot,"userdata",8,100);partition(macosSlot,"macos",101,506);userdata=101;checksums();
-    RootLayout layout;const char *why=nullptr;
-    assert(findRootLayout(&layout,&why) && layout.manifestStatus==0 && layout.userdataFirst==101 && layout.userdataLast==506);
+  for(const char *ownName : {"unixnu", "macos"}) {
+    for(unsigned macosSlot=0;macosSlot<2;++macosSlot) {
+      fixture();partition(1-macosSlot,"userdata",8,100);partition(macosSlot,ownName,101,506);userdata=101;checksums();
+      RootLayout layout;const char *why=nullptr;
+      assert(findRootLayout(&layout,&why) && layout.manifestStatus==0 && layout.userdataFirst==101 && layout.userdataLast==506);
+    }
+    expect([&]{partition(0,ownName,8,506);},true,0);
+    expect([&]{partition(0,ownName,8,100);partition(1,ownName,101,506);},false,0);
   }
-  expect([&]{partition(0,"macos",8,506);},true,0);
-  expect([&]{partition(0,"macos",8,100);partition(1,"macos",101,506);},false,0);
+  expect([&]{partition(0,"unixnu",8,100);partition(1,"macos",101,506);},false,0);
   expect([&]{partition(0,"macos",8,100);partition(1,"userdata",101,200);partition(2,"userdata",201,506);},false,0);
+  expect([&]{partition(0,"unixnu",8,100);partition(1,"userdata",101,200);partition(2,"userdata",201,506);},false,0);
   expect([&]{partition(0,"macos",101,506);partition(1,"userdata",8,200);},false,0);   // the two overlap
+  expect([&]{partition(0,"unixnu",101,506);partition(1,"userdata",8,200);},false,0);  // the two overlap
   expect([&]{partition(0,"macos2",8,506);},false,0);
+  expect([&]{partition(0,"unixnu2",8,506);},false,0);
   expect([]{manifest[0]^=1;},true,1);
   expect([]{put32(manifest+12,5);},true,2);
   expect([]{manifest[4064]^=1;},true,3,false);
