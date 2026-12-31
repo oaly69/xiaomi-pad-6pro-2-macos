@@ -379,7 +379,7 @@ def _run_mode1_default(plan_obj, *, log_fn=lambda msg: None, f2fs_ko_path=DEFAUL
             log_fn(f'卸载 {mnt}')
             subprocess.run(['umount', mnt], check=True)
     log_fn('执行 fsck.f2fs 只读完整性校验')
-    subprocess.run([fsck_bin, '-n', plan_obj.userdata_node], check=True)
+    subprocess.run([fsck_bin, '--dry-run', plan_obj.userdata_node], check=True)
     after_blocks = read_f2fs_super_blocks(plan_obj.userdata_node)
     need(after_blocks <= limit_blocks, f'缩容后 F2FS 块数仍超限: {after_blocks} > {limit_blocks}')
     return after_blocks

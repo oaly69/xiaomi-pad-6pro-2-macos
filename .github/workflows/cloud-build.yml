@@ -44,9 +44,9 @@ on:
         type: string
         default: "733ec93c4b6e41e9b08eef71c7062a9f4758418f"
       unique_chip_id:
-        description: "Synthetic 8-hex-digit placeholder seed (never a real device ID)"
+        description: "Synthetic 16-hex-digit placeholder seed (matches build-mac.sh, never a real device ID)"
         type: string
-        default: "00000002"
+        default: "0000000000000002"
 
 permissions:
   contents: read
@@ -190,7 +190,8 @@ jobs:
           python3 ../device/scripts/prepare-macos-install.py --page-size "${{ inputs.page_size }}"
           df -h
           IPSW_URL=$(python3 -c "import json,glob; files=glob.glob('out/liuqin/**/inputs.json', recursive=True); print(json.load(open(files[0])).get('ipsw_url','')) if files else print('')" || true)
-          echo "IPSW_URL=$IPSW_URL" >> "$GITHUB_ENV"
+          PINNED_IPSW_URL="https://updates.cdn-apple.com/2026FallSeed/53df7654-4865-4259-8dae-30177b76f104/UniversalMac_27.3_26C5035r_Restore.ipsw"
+          echo "IPSW_URL=${IPSW_URL:-$PINNED_IPSW_URL}" >> "$GITHUB_ENV"
           # Delete downloaded IPSW archive right after kernelcache & DMGs are extracted
           rm -f out/ipsw/26C5035r/*.ipsw /tmp/*.ipsw || true
           df -h
@@ -208,7 +209,10 @@ jobs:
           CFG_DIR=$([ "${{ inputs.page_size }}" = "4k" ] && echo "liuqin_macos_4k" || echo "liuqin_macos")
           WORK="out/liuqin/macos-27.3-26C5035r/$CFG_DIR"
           test -f "$WORK/userdata/userdata-root.json"
+          # Preserve only the 4 KiB manifest header required by make-installer-pack.py and free ~17 GiB immediately.
+          head -c 4096 "$WORK/userdata/userdata-root.img" > "$WORK/userdata/userdata-root.header"
           rm -f "$WORK/userdata/userdata-root.img"
+          mv "$WORK/userdata/userdata-root.header" "$WORK/userdata/userdata-root.img"
           df -h
 
       - name: Package kernel/firmware/seed and emit pack (NO Apple DMG or full kernel in artifact)
@@ -237,7 +241,13 @@ jobs:
             --gib "${{ inputs.data_size_gib }}" --volume-uuid "$VOL_UUID" --skip-setup
           python3 device/scripts/make-installer-seed.py UniXNU "$DMG" pack-work/blank.dbr pack-work/seed \
             --from 12 --to "${{ inputs.seed_to_gib }}" --step 2
-          rm -f "$DMG" UniXNU/out/ipsw/26C5035r/*.dmg || true
+          # Free extracted DMG/AEA bytes immediately while leaving 0-byte placeholders for make-installer-pack.py name checks.
+          for f in UniXNU/out/ipsw/26C5035r/*.dmg UniXNU/out/ipsw/26C5035r/*.aea; do
+            if [ -f "$f" ]; then
+              rm -f "$f"
+              touch "$f"
+            fi
+          done
           df -h
 
           EXTRA_ARGS=()
@@ -254,7 +264,7 @@ jobs:
           PAYLOAD_SIZE=$(wc -c < "$WORK/payload/payload.img" | awk '{ print $1 }')
           python3 device/scripts/make-installer-pack.py "$WORK" \
             --base pack-work/base --seed pack-work/seed --kernelcache "$KC" \
-            --ipsw "${IPSW_URL:-https://updates.cdn-apple.com/}" --version "${{ inputs.version }}" \
+            --ipsw "$IPSW_URL" --version "${{ inputs.version }}" \
             "pack-out/${{ inputs.version }}"
           python3 - <<PY
           import json
@@ -316,7 +326,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
-            clang lld llvm device-tree-compiler zstd dpkg-deb make \
+            clang lld llvm device-tree-compiler zstd dpkg make \
             python3-fonttools bc bison flex libssl-dev libelf-dev dwarves f2fs-tools file unzip
 
       - name: Compile static aarch64 f2fs-shrink & attempt f2fs.ko build
@@ -360,7 +370,7 @@ jobs:
           PY
           make -C /tmp/ksrc ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
           make -C /tmp/ksrc ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" modules_prepare
-          make -C /tmp/ksrc ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" M=fs/f2fs modules
+          make -C /tmp/ksrc ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- KBUILD_MODPOST_WARN=1 -j"$(nproc)" M=fs/f2fs modules
           cp /tmp/ksrc/fs/f2fs/f2fs.ko build/ko/f2fs.ko
 
       - name: Assemble installer.img, KSU companion ZIP, and enforce dual 192 MiB cap

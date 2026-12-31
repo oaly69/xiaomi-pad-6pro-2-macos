@@ -161,11 +161,19 @@ def main():
                     run(args.f2fs_shrink, 'shrink', ud_part, str(old_b), str(before), str(new_b // 4096))
                 finally:
                     run('umount', mnt)
-                run('fsck.f2fs', '-f', '-n', ud_part)
+                run('fsck.f2fs', '-f', '--dry-run', ud_part)
                 return lossless.read_f2fs_super_blocks(ud_part)
 
             lossless.apply(pl, confirmed_hold_ms=2000, battery=(85, False), mode1_runner=_runner)
-            run('fsck.f2fs', '-f', '-n', ud_part)
+            run('fsck.f2fs', '-f', '--dry-run', ud_part)
+            st_after = disk.Storage(loop)
+            ud_after = st_after.userdata
+            ux_after = st_after.macos
+            assert ud_after.first == USERDATA_FIRST, f'userdata first_lba changed: {ud_after.first} != {USERDATA_FIRST}'
+            assert ux_after is not None and ux_after.name == 'unixnu', f'missing unixnu partition after apply: {ux_after}'
+            assert ud_after.last < ux_after.first, f'overlap: userdata.last={ud_after.last} >= unixnu.first={ux_after.first}'
+            assert (ux_after.first * SECTOR) % (1 << 20) == 0, f'unixnu first not 1 MiB aligned: {ux_after.first}'
+            assert ((ux_after.last - ux_after.first + 1) * SECTOR) >= args.target_unixnu_gib * (1 << 30) - (1 << 20)
             run('mount', '-t', 'f2fs', '-o', 'ro', ud_part, mnt)
             try:
                 for fname, expected in digests.items():
@@ -173,6 +181,9 @@ def main():
                         assert hashlib.file_digest(fh, 'sha256').hexdigest() == expected, f'corrupted: {fname}'
             finally:
                 run('umount', mnt)
+            ud_gib = (ud_after.last - ud_after.first + 1) * SECTOR / (1 << 30)
+            ux_gib = (ux_after.last - ux_after.first + 1) * SECTOR / (1 << 30)
+            print(f'GPT after: userdata={ud_after.first}..{ud_after.last} ({ud_gib:.2f} GiB), unixnu={ux_after.first}..{ux_after.last} ({ux_gib:.2f} GiB)')
             print(f'PASS: loopback 128GB F2FS shrink ({args.used_gib:.2f} GiB used -> {args.target_unixnu_gib} GiB unixnu), {len(digests)} files verified')
         finally:
             run('losetup', '-d', loop)

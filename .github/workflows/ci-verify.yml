@@ -408,6 +408,6 @@ jobs:
             echo "### Loopback 128 GB F2FS E2E"
             echo "- Sparse GPT geometry: 128 GB (\`30,491,648\` x 4096 B LBAs, \`userdata=2758144..30491642\`)"
             echo "- Fill volume tested: **${USED_GIB} GiB** (${MODE_NOTE})"
-            echo "- Target \`unixnu\`: **40 GiB**, \`fsck.f2fs -f -n\`, SHA-256 zero-corruption verified."
+            echo "- Target \`unixnu\`: **40 GiB**, \`fsck.f2fs -f --dry-run\`, SHA-256 zero-corruption verified."
           } >> "$GITHUB_STEP_SUMMARY"
           df -h
