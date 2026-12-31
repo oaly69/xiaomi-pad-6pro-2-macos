@@ -34,19 +34,15 @@ export UNIXNU_ROOT="$PROJ/UniXNU"
 die() { echo "error: $*" >&2; exit 1; }
 
 ram_gb() {
-  case "${LIUQIN_RAM_GB:-12}" in
-    12|12gb|12GB) echo 12 ;;
+  case "${LIUQIN_RAM_GB:-8}" in
     8|8gb|8GB) echo 8 ;;
-    *) die "unsupported LIUQIN_RAM_GB '${LIUQIN_RAM_GB:-}': expected 12 or 8" ;;
+    12|12gb|12GB) echo 12 ;;
+    *) die "unsupported LIUQIN_RAM_GB '${LIUQIN_RAM_GB:-}': expected 8 or 12" ;;
   esac
 }
 
 variant_device() {
-  if [ "$(ram_gb)" = 8 ]; then
-    "$T/env/bin/python3" "$DEVICE/scripts/liuqin_variant.py" --ram 8 --prepare "$DEVICE/build/liuqin-device-8gb"
-  else
-    echo "$DEVICE"
-  fi
+  "$T/env/bin/python3" "$DEVICE/scripts/liuqin_variant.py" --ram "$(ram_gb)" --prepare "$DEVICE/build/liuqin-device-$(ram_gb)gb"
 }
 
 tools() {
@@ -213,12 +209,13 @@ boot() {
 }
 
 pack() {   # with an account of nobody's (admin, admin) and a placeholder for the device number, which the installer replaces
-  local version=${1:?a version, such as 0.1.0} P="$PROJ/pack" image="$PROJ/UniXNU/out/ipsw/26C5035r/141-22233-021.dmg"
+  local version=${1:?a version, such as 0.1.0} P="$PROJ/pack" image="$PROJ/UniXNU/out/ipsw/26C5035r/141-22233-021.dmg" add_mode=0
   [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "three numbers with dots between them: $version"
-  if [ "$(ram_gb)" = 12 ]; then [ ! -e "$P/$version" ] || die "pack/$version exists already; take another version"
-  else
-    [ -f "$P/$version/pack.json" ] || die "make pack $version for 12 GB first; the build for $(ram_gb) GB is added to it"
+  if [ -f "$P/$version/pack.json" ]; then
     [ ! -e "$P/$version/memory-$(ram_gb)" ] || die "pack/$version has a build for $(ram_gb) GB already"
+    add_mode=1
+  else
+    [ ! -e "$P/$version" ] || die "pack/$version exists already; take another version"
   fi
   [ -f "$image" ] || die "run the step images first"
   [ -f "$WORK/userdata/userdata-root.json" ] || die "run the step system first"
@@ -227,16 +224,16 @@ pack() {   # with an account of nobody's (admin, admin) and a placeholder for th
   gib=$("$T/env/bin/python3" "$DEVICE/scripts/liuqin_variant.py" --ram "$(ram_gb)" --data-gib)
   [ -f "$P/blank.dbr" ] || sudo /usr/bin/env PYTHONDONTWRITEBYTECODE=1 "$T/env/bin/python3" "$PROJ/UniXNU/scripts/make-macos-data-seed.py" "$image" "$P/blank.dbr" \
     --gib "$gib" --volume-uuid "$(volume_uuid)" --skip-setup
-  [ -f "$P/seed/sizes.json" ] || python3 "$DEVICE/scripts/make-installer-seed.py" "$PROJ/UniXNU" "$image" "$P/blank.dbr" "$P/seed" --from 24 --to 480
+  [ -f "$P/seed/sizes.json" ] || python3 "$DEVICE/scripts/make-installer-seed.py" "$PROJ/UniXNU" "$image" "$P/blank.dbr" "$P/seed" --from 12 --to 480 --step 2
   export LIUQIN_VERSION="$version"
   package "$P/seed/seed.dbr" 0000000000000002
   rm -rf "$P/base"; mkdir "$P/base"; cp "$WORK/boot/boot.img" "$WORK/boot/boot.json" "$WORK/payload/payload.img" "$WORK/payload/payload.json" "$P/base/"
-  if [ "$(ram_gb)" != 12 ]; then
+  if [ "$add_mode" = 1 ]; then
     LIUQIN_RAM_GB="$(ram_gb)" python3 "$DEVICE/scripts/make-installer-pack.py" --add-to "$P/$version" --base "$P/base" --seed "$P/seed" --kernelcache "$UNIXNU_KERNELCACHE"
     echo "ready: $P/$version, now also for $(ram_gb) GB"; return
   fi
-  python3 "$DEVICE/scripts/make-installer-pack.py" "$WORK" --base "$P/base" --seed "$P/seed" --kernelcache "$UNIXNU_KERNELCACHE" --ipsw "$IPSW" --version "$version" "$P/$version"
-  echo "ready: $P/$version"
+  LIUQIN_RAM_GB="$(ram_gb)" python3 "$DEVICE/scripts/make-installer-pack.py" "$WORK" --base "$P/base" --seed "$P/seed" --kernelcache "$UNIXNU_KERNELCACHE" --ipsw "$IPSW" --version "$version" "$P/$version"
+  echo "ready: $P/$version ($(ram_gb) GB primary)"
 }
 
 system() {

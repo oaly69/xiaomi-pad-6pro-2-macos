@@ -65,8 +65,9 @@ static bool rootEntryNamed (const uint8_t *entry, const char *wanted)
 }
 
 // Find the partition that holds macOS in LUN 0's primary GPT (4096-byte sectors), then read the manifest at its first block:
-// the one named "macos" if there is one, else "userdata". Beside a partition named "macos", "userdata" is Android's: nothing here
-// may then read a manifest from it, and the persistent store, whose place comes from this layout, must stay out of it.
+// the one named "unixnu" or "macos" if there is one, else "userdata". Beside a partition named "unixnu" or "macos", "userdata"
+// is Android's: nothing here may then read a manifest from it, and the persistent store, whose place comes from this layout,
+// must stay out of it.
 // Read-only. Returns false only if the GPT itself is unusable.
 static bool findRootLayout (RootLayout *layout, const char **why)
 {
@@ -115,7 +116,7 @@ static bool findRootLayout (RootLayout *layout, const char **why)
     *why = "GPT entries CRC";
     return false;
   }
-  bool own = false, shared = false;       // "macos", "userdata"
+  bool own = false, shared = false;       // "unixnu" / "macos", "userdata"
   for (uint32_t index = 0; index < count; index++) {
     const uint8_t *entry = gScratch + index * 128;
     if (!rootEntryUsed (entry)) continue;
@@ -131,9 +132,10 @@ static bool findRootLayout (RootLayout *layout, const char **why)
         return false;
       }
     }
-    const bool isOwn = rootEntryNamed (entry, "macos"), isShared = rootEntryNamed (entry, "userdata");
+    const bool isOwn = rootEntryNamed (entry, "unixnu") || rootEntryNamed (entry, "macos"),
+               isShared = rootEntryNamed (entry, "userdata");
     if (isOwn ? own : isShared && shared) {
-      *why = isOwn ? "duplicate macos partition" : "duplicate userdata partition";
+      *why = isOwn ? "duplicate unixnu/macos partition" : "duplicate userdata partition";
       return false;
     }
     if (isOwn || (isShared && !own)) {

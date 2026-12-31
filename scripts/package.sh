@@ -16,7 +16,9 @@ Options:
   --page-size <16k|4k>    CPU page size (default: 16k = 16 KiB CPU + 4 KiB GPU hybrid).
   --gpu-backend <m2v|native>
                           Metal GPU backend (default/qualified for liuqin: m2v metal2vulkan/Turnip).
-  --ram <12gb|8gb>        Hardware variant: default 12 GB + 256 GB CSOT; 8gb selects the 8 GB + 128 GB Tianma map (or LIUQIN_RAM_GB).
+  --ram <8gb|12gb>        Hardware variant: default 8 GB + 128 GB Tianma (touch-fw=1); 12gb selects 12 GB + 256 GB CSOT.
+  --touch-fw <1|0>        Touch firmware override (default: 1 for Tianma m81_36_02_0a, 0 for CSOT m81_42_02_0b).
+  --data-gib <GiB>        macOS Data volume seed size in GiB (default: 20 on 8gb lossless dual-boot).
   --uefi <path>           Path to uefi-sheng checkout (forwarded to unixnu).
   --init-data             Create a new installation Data seed if none exists (forwarded).
   --dry-run               Print resolved paths, defconfig and command without building.
@@ -32,7 +34,9 @@ OS_RAW=""
 UNIXNU_ARG="${UNIXNU_ROOT:-}"
 PAGE_SIZE_RAW=""
 GPU_BACKEND="${UNIXNU_GPU_BACKEND:-m2v}"
-RAM_RAW="${LIUQIN_RAM_GB:-12}"
+RAM_RAW="${LIUQIN_RAM_GB:-8}"
+TOUCH_FW_RAW="${LIUQIN_TOUCH_FW:-}"
+DATA_GIB_RAW="${LIUQIN_DATA_GIB:-}"
 UEFI_ARG="${UNIXNU_UEFI:-}"
 INIT_DATA=0
 DRY_RUN=0
@@ -64,10 +68,20 @@ while [ $# -gt 0 ]; do
     --gpu-backend=*)
       GPU_BACKEND="${1#*=}"; shift ;;
     --ram)
-      [ $# -ge 2 ] || { echo "error: --ram requires 12gb or 8gb" >&2; exit 2; }
+      [ $# -ge 2 ] || { echo "error: --ram requires 8gb or 12gb" >&2; exit 2; }
       RAM_RAW="$2"; shift 2 ;;
     --ram=*)
       RAM_RAW="${1#*=}"; shift ;;
+    --touch-fw)
+      [ $# -ge 2 ] || { echo "error: --touch-fw requires 0 or 1" >&2; exit 2; }
+      TOUCH_FW_RAW="$2"; shift 2 ;;
+    --touch-fw=*)
+      TOUCH_FW_RAW="${1#*=}"; shift ;;
+    --data-gib)
+      [ $# -ge 2 ] || { echo "error: --data-gib requires an integer GiB size" >&2; exit 2; }
+      DATA_GIB_RAW="$2"; shift 2 ;;
+    --data-gib=*)
+      DATA_GIB_RAW="${1#*=}"; shift ;;
     --uefi)
       [ $# -ge 2 ] || { echo "error: --uefi requires a path" >&2; exit 2; }
       UEFI_ARG="$2"; shift 2 ;;
@@ -115,10 +129,10 @@ case "$GPU_BACKEND" in
 esac
 
 case "$RAM_RAW" in
-  12|12gb|12GB) RAM_LABEL="12gb" ;;
   8|8gb|8GB) RAM_LABEL="8gb" ;;
+  12|12gb|12GB) RAM_LABEL="12gb" ;;
   *)
-    echo "error: unsupported --ram '$RAM_RAW' (expected 12gb or 8gb)" >&2
+    echo "error: unsupported --ram '$RAM_RAW' (expected 8gb or 12gb)" >&2
     exit 2 ;;
 esac
 
@@ -149,11 +163,13 @@ export UNIXNU_PAGE_SIZE="$PAGE_SIZE_BYTES"
 export UNIXNU_GPU_BACKEND="$GPU_BACKEND"
 export UNIXNU_UNIQUE_CHIP_ID="${UNIXNU_UNIQUE_CHIP_ID:-00000001}"
 export LIUQIN_RAM_GB="${RAM_LABEL%gb}"
+[ -n "$TOUCH_FW_RAW" ] && export LIUQIN_TOUCH_FW="$TOUCH_FW_RAW"
+[ -n "$DATA_GIB_RAW" ] && export LIUQIN_DATA_GIB="$DATA_GIB_RAW"
 export UNIXNU_ROOT="$ROOT"
-BUILD_DEVICE="$DEVICE"
-if [ "$LIUQIN_RAM_GB" = 8 ]; then
-  BUILD_DEVICE=$(python3 "$DEVICE/scripts/liuqin_variant.py" --ram 8 --prepare "$DEVICE/build/liuqin-device-8gb")
-fi
+VARIANT_ARGS=(--ram "$LIUQIN_RAM_GB" --prepare "$DEVICE/build/liuqin-device-${RAM_LABEL}")
+[ -n "$TOUCH_FW_RAW" ] && VARIANT_ARGS+=(--touch-fw "$TOUCH_FW_RAW")
+[ -n "$DATA_GIB_RAW" ] && VARIANT_ARGS+=(--data-gib "$DATA_GIB_RAW")
+BUILD_DEVICE=$(python3 "$DEVICE/scripts/liuqin_variant.py" "${VARIANT_ARGS[@]}")
 export UNIXNU_DEVICE="$BUILD_DEVICE"
 # Apple's original kernel cache for the prelink step: the copy that the release step extracts from the IPSW.
 export UNIXNU_KERNELCACHE="${UNIXNU_KERNELCACHE:-$ROOT/out/ipsw/${OS_PROFILE##*-}/kernelcache.decompressed}"

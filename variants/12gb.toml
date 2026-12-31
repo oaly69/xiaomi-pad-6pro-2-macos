@@ -1,0 +1,21 @@
+# Optional 12 GB + 256 GB CSOT variant for liuqin. The default board.toml in
+# this fork targets the 8 GB + 128 GB Tianma tablet (touch-fw=1);
+# scripts/liuqin_variant.py merges these values when LIUQIN_RAM_GB=12 (--ram 12gb).
+
+["variant"]
+"touch_fw" = 0
+
+["board"]
+"description" = "Xiaomi Pad 6 Pro (liuqin, SM8475, 12GB/256GB, CSOT)"
+
+["userdata"]
+"last_lba" = 61731834
+
+["firmware"."defines"]
+"LIUQIN_RAM_GB" = "12"
+
+["payload"."runtime"]
+"data_gib" = 200
+
+["payload"."adt"]
+"owned_memory_size" = "0x180000000"
