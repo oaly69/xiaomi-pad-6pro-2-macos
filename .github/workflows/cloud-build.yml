@@ -47,6 +47,11 @@ on:
         description: "Synthetic 16-hex-digit placeholder seed (matches build-mac.sh, never a real device ID)"
         type: string
         default: "0000000000000002"
+      macos_runner:
+        description: "macOS runner for build-pack-macos (self-hosted-arm64 routes to [self-hosted, macOS, ARM64])"
+        type: choice
+        options: ["macos-26", "macos-26-intel", "macos-15-intel", "self-hosted-arm64"]
+        default: "macos-26"
 
 permissions:
   contents: read
@@ -72,8 +77,8 @@ defaults:
 
 jobs:
   build-pack-macos:
-    name: Build kernel & installer pack (macos-26, disk-controlled)
-    runs-on: macos-26
+    name: Build kernel & installer pack (${{ inputs.macos_runner }}, disk-controlled)
+    runs-on: ${{ inputs.macos_runner == 'self-hosted-arm64' && fromJSON('["self-hosted","macOS","ARM64"]') || inputs.macos_runner }}
     timeout-minutes: 360
     steps:
       - name: Validate dispatch parameters against hardware gates
@@ -95,11 +100,25 @@ jobs:
           echo "Validated: ram=$RAM touch_fw=$TOUCH_FW target_macos_gib=$TARGET_GIB data_size_gib=$DATA_GIB seed_to_gib=$SEED_TO"
           df -h
 
-      - name: Reclaim unused disk space on macos-26 runner
+      - name: Reclaim unused disk space on hosted macOS runner
+        if: runner.environment == 'github-hosted'
         run: |
           sudo rm -rf /Applications/Xcode_15*.app /Applications/Xcode_16*.app /Users/runner/hostedtoolcache/CodeQL /Users/runner/.rustup/toolchains/* 2>/dev/null || true
           sudo rm -rf /Library/Developer/CoreSimulator/Images/* /Users/runner/.cache/* 2>/dev/null || true
           df -h
+
+      - name: Inspect available disk and retained Xcode installations
+        run: |
+          set -euo pipefail
+          echo "=== Runner: os=${{ runner.os }} arch=${{ runner.arch }} env=${{ runner.environment }} input=${{ inputs.macos_runner }} ==="
+          df -h
+          echo "=== /Applications/Xcode*.app ==="
+          for app in /Applications/Xcode*.app; do
+            if [ -d "$app" ]; then
+              ver=$("$app/Contents/Developer/usr/bin/xcodebuild" -version 2>/dev/null | tr '\n' ' ' || echo "unknown")
+              echo "$app -> $ver"
+            fi
+          done
 
       - name: Check out device, UniXNU core, and uefi-sheng
         uses: actions/checkout@v4
@@ -159,6 +178,8 @@ jobs:
           done
           [ -n "$XCODE_DEV" ] || { echo "No usable Xcode found" >&2; exit 1; }
           echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          echo "Selected DEVELOPER_DIR=$XCODE_DEV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version || true
           brew install openssl@3 llvm lld mtools dtc nasm glslang shaderc spirv-tools \
             blacktop/tap/ipsw unifdef zstd cmake ninja pkgconf rustup bison
           LLVM_PREFIX=$(brew --prefix llvm)
@@ -192,8 +213,11 @@ jobs:
           IPSW_URL=$(python3 -c "import json,glob; files=glob.glob('out/liuqin/**/inputs.json', recursive=True); print(json.load(open(files[0])).get('ipsw_url','')) if files else print('')" || true)
           PINNED_IPSW_URL="https://updates.cdn-apple.com/2026FallSeed/53df7654-4865-4259-8dae-30177b76f104/UniversalMac_27.3_26C5035r_Restore.ipsw"
           echo "IPSW_URL=${IPSW_URL:-$PINNED_IPSW_URL}" >> "$GITHUB_ENV"
-          # Delete downloaded IPSW archive right after kernelcache & DMGs are extracted
-          rm -f out/ipsw/26C5035r/*.ipsw /tmp/*.ipsw || true
+          # Delete downloaded IPSW archive inside workspace; touch /tmp/*.ipsw only on hosted runners.
+          rm -f out/ipsw/26C5035r/*.ipsw || true
+          if [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ]; then
+            rm -f /tmp/*.ipsw || true
+          fi
           df -h
 
       - name: Build userdata manifest/json and immediately remove ~17 GiB temp userdata-root.img
