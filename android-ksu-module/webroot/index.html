@@ -110,6 +110,15 @@
           先执行 <strong>Disarm-Before-Run</strong>（原子移走 <code>pending_shrink.json</code>），
           遇任何异常或非零返回码均执行 <strong>Fail-Open</strong>（不生成 Receipt、不切槽、直接正常进 MIUI 14）。
         </p>
+        <div class="banner warn">
+          重要提醒：本机首次在线缩容建议插电且留出数分钟等待，切勿长按电源强制关机；若开机后提示 Receipt 已生成但未自动切槽，请进入「5. 互切与日志」手动切槽重启。
+        </div>
+        <div id="manual-switch-banner" class="banner warn hidden">
+          <div id="manual-switch-text"></div>
+          <div class="row wrap">
+            <button id="btn-manual-switch-installer" class="btn primary">手动切槽进入安装器</button>
+          </div>
+        </div>
         <div class="slider-wrap">
           <div class="row between">
             <span>macOS <code>unixnu</code> 分区大小</span>

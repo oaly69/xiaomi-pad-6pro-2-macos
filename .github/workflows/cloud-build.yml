@@ -1,0 +1,441 @@
+name: liuqin cloud build (zero-PC)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ram:
+        description: "RAM variant (locked default: 8gb for Xiaomi Pad 6 Pro 8+128GB)"
+        type: choice
+        options: ["8gb", "12gb"]
+        default: "8gb"
+      touch_fw:
+        description: "Touch firmware (1 = Tianma m81_36_02_0a, 0 = CSOT m81_42_02_0b)"
+        type: choice
+        options: ["1", "0"]
+        default: "1"
+      target_macos_gib:
+        description: "Default target unixnu partition size in GiB (range 32-50)"
+        type: string
+        default: "40"
+      data_size_gib:
+        description: "Default APFS Data seed size in GiB (20 matches 40 GiB unixnu)"
+        type: string
+        default: "20"
+      page_size:
+        description: "CPU page size (16k default hybrid 16K CPU / 4K GPU; 4k fallback)"
+        type: choice
+        options: ["16k", "4k"]
+        default: "16k"
+      gpu_turnip:
+        description: "Enable TurnipMetal (gpu-turnip=1) beside m2v fallback"
+        type: choice
+        options: ["1", "0"]
+        default: "1"
+      seed_to_gib:
+        description: "Maximum installer Data seed size generated (--to; 64 fits 128 GB UFS)"
+        type: string
+        default: "64"
+      version:
+        description: "Release/test version tag (major.release.test)"
+        type: string
+        default: "0.4.10"
+      core_ref:
+        description: "Pinned UniXNU core commit"
+        type: string
+        default: "733ec93c4b6e41e9b08eef71c7062a9f4758418f"
+      unique_chip_id:
+        description: "Synthetic 16-hex-digit placeholder seed (matches build-mac.sh, never a real device ID)"
+        type: string
+        default: "0000000000000002"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: liuqin-cloud-build-${{ github.ref }}-${{ inputs.ram }}-${{ inputs.touch_fw }}
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+  UNIXNU_IPSW_JOBS: 16
+  UNIXNU_IPSW_BUILD: 26C5035r
+  UNIXNU_XNU_TARGET: macosx
+  LIUQIN_KERNEL_REPO: "https://github.com/yzddmr6/linux-sm8450-liuqin.git"
+  LIUQIN_KERNEL_REF: "c25f056e0c20e7a9fd0632598909568005fdfc56"
+  BOOT_MAX_BYTES: "201326592"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build-pack-macos:
+    name: Build kernel & installer pack (macos-26, disk-controlled)
+    runs-on: macos-26
+    timeout-minutes: 360
+    steps:
+      - name: Validate dispatch parameters against hardware gates
+        env:
+          RAM: ${{ inputs.ram }}
+          TOUCH_FW: ${{ inputs.touch_fw }}
+          TARGET_GIB: ${{ inputs.target_macos_gib }}
+          DATA_GIB: ${{ inputs.data_size_gib }}
+          SEED_TO: ${{ inputs.seed_to_gib }}
+        run: |
+          set -euo pipefail
+          if [ "$RAM" = "8gb" ] && [ "$TOUCH_FW" != "1" ]; then
+            echo "WARNING: 8gb target defaulted to Tianma (touch-fw=1); requested touch_fw=$TOUCH_FW"
+          fi
+          if [ "$TARGET_GIB" -lt 32 ] || [ "$TARGET_GIB" -gt 50 ]; then
+            echo "ERROR: target_macos_gib ($TARGET_GIB) outside 32-50 GiB" >&2
+            exit 1
+          fi
+          echo "Validated: ram=$RAM touch_fw=$TOUCH_FW target_macos_gib=$TARGET_GIB data_size_gib=$DATA_GIB seed_to_gib=$SEED_TO"
+          df -h
+
+      - name: Reclaim unused disk space on macos-26 runner
+        run: |
+          sudo rm -rf /Applications/Xcode_15*.app /Applications/Xcode_16*.app /Users/runner/hostedtoolcache/CodeQL /Users/runner/.rustup/toolchains/* 2>/dev/null || true
+          sudo rm -rf /Library/Developer/CoreSimulator/Images/* /Users/runner/.cache/* 2>/dev/null || true
+          df -h
+
+      - name: Check out device, UniXNU core, and uefi-sheng
+        uses: actions/checkout@v4
+        with:
+          path: device
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ inputs.core_ref }}
+          path: UniXNU
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: f8cd5789f33614fabee0901fbb512b050efbaa58
+          path: uefi-sheng
+          submodules: false
+          persist-credentials: false
+
+      - name: Apply device-side UniXNU patches and init uefi-sheng submodules
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          (
+            cd UniXNU
+            for patch in ../device/patches/unixnu/*.patch; do
+              echo "Applying $(basename "$patch")"
+              git apply "$patch"
+            done
+            for set in adrenometal:AdrenoMetal gopframebuffer:GopFramebuffer; do
+              for patch in ../device/patches/"${set%%:*}"/*.patch; do
+                echo "Applying ${set%%:*}/$(basename "$patch")"
+                git -C "drivers/${set#*:}" apply "$PWD/$patch"
+              done
+            done
+          )
+          git -C uefi-sheng submodule update --init --depth 1 -- \
+            Common/Mu Common/Mu_OEM_Sample Mu_Basecore Silicium-ACPI \
+            Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl
+          df -h
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Select Xcode and install host tools
+        run: |
+          set -euo pipefail
+          XCODE_DEV=""
+          for cand in /Applications/Xcode_26.6.app/Contents/Developer $(ls -d /Applications/Xcode_26.*.app/Contents/Developer 2>/dev/null | sort -V | tail -n 1 || true) /Applications/Xcode.app/Contents/Developer; do
+            if [ -n "$cand" ] && [ -d "$cand" ]; then
+              XCODE_DEV="$cand"
+              break
+            fi
+          done
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode found" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          brew install openssl@3 llvm lld mtools dtc nasm glslang shaderc spirv-tools \
+            blacktop/tap/ipsw unifdef zstd cmake ninja pkgconf rustup bison
+          LLVM_PREFIX=$(brew --prefix llvm)
+          LLD_PREFIX=$(brew --prefix lld)
+          BISON_PREFIX=$(brew --prefix bison)
+          TOOLCHAIN_DIR="$PWD/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          echo "$BISON_PREFIX/bin" >> "$GITHUB_PATH"
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          df -h
+
+      - name: Prepare macOS 27.3 IPSW inputs (delete ~27.2 GB IPSW immediately after extract)
+        working-directory: UniXNU
+        env:
+          UNIXNU_DEVICE: ${{ github.workspace }}/device
+          UNIXNU_UEFI: ${{ github.workspace }}/uefi-sheng
+          UNIXNU_PAGE_SIZE: ${{ inputs.page_size == '4k' && '4096' || '16384' }}
+          LIUQIN_RAM_GB: ${{ inputs.ram == '12gb' && '12' || '8' }}
+          LIUQIN_TOUCH_FW: ${{ inputs.touch_fw }}
+          LIUQIN_DATA_GIB: ${{ inputs.data_size_gib }}
+        run: |
+          set -euo pipefail
+          python3 ../device/scripts/prepare-macos-install.py --page-size "${{ inputs.page_size }}"
+          df -h
+          IPSW_URL=$(python3 -c "import json,glob; files=glob.glob('out/liuqin/**/inputs.json', recursive=True); print(json.load(open(files[0])).get('ipsw_url','')) if files else print('')" || true)
+          PINNED_IPSW_URL="https://updates.cdn-apple.com/2026FallSeed/53df7654-4865-4259-8dae-30177b76f104/UniversalMac_27.3_26C5035r_Restore.ipsw"
+          echo "IPSW_URL=${IPSW_URL:-$PINNED_IPSW_URL}" >> "$GITHUB_ENV"
+          # Delete downloaded IPSW archive right after kernelcache & DMGs are extracted
+          rm -f out/ipsw/26C5035r/*.ipsw /tmp/*.ipsw || true
+          df -h
+
+      - name: Build userdata manifest/json and immediately remove ~17 GiB temp userdata-root.img
+        working-directory: UniXNU
+        env:
+          UNIXNU_DEVICE: ${{ github.workspace }}/device
+          UNIXNU_PAGE_SIZE: ${{ inputs.page_size == '4k' && '4096' || '16384' }}
+          LIUQIN_RAM_GB: ${{ inputs.ram == '12gb' && '12' || '8' }}
+        run: |
+          set -euo pipefail
+          python3 ../device/scripts/build-userdata-macos.py --page-size "${{ inputs.page_size }}"
+          df -h
+          CFG_DIR=$([ "${{ inputs.page_size }}" = "4k" ] && echo "liuqin_macos_4k" || echo "liuqin_macos")
+          WORK="out/liuqin/macos-27.3-26C5035r/$CFG_DIR"
+          test -f "$WORK/userdata/userdata-root.json"
+          # Preserve only the 4 KiB manifest header required by make-installer-pack.py and free ~17 GiB immediately.
+          head -c 4096 "$WORK/userdata/userdata-root.img" > "$WORK/userdata/userdata-root.header"
+          rm -f "$WORK/userdata/userdata-root.img"
+          mv "$WORK/userdata/userdata-root.header" "$WORK/userdata/userdata-root.img"
+          df -h
+
+      - name: Package kernel/firmware/seed and emit pack (NO Apple DMG or full kernel in artifact)
+        env:
+          UNIXNU_ROOT: ${{ github.workspace }}/UniXNU
+          UNIXNU_DEVICE: ${{ github.workspace }}/device
+          UNIXNU_UEFI: ${{ github.workspace }}/uefi-sheng
+          UNIXNU_PAGE_SIZE: ${{ inputs.page_size == '4k' && '4096' || '16384' }}
+          UNIXNU_UNIQUE_CHIP_ID: ${{ inputs.unique_chip_id }}
+          LIUQIN_RAM_GB: ${{ inputs.ram == '12gb' && '12' || '8' }}
+          LIUQIN_TOUCH_FW: ${{ inputs.touch_fw }}
+          LIUQIN_DATA_GIB: ${{ inputs.data_size_gib }}
+          LIUQIN_SEED_TO_GIB: ${{ inputs.seed_to_gib }}
+          LIUQIN_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          CFG_DIR=$([ "${{ inputs.page_size }}" = "4k" ] && echo "liuqin_macos_4k" || echo "liuqin_macos")
+          WORK="$PWD/UniXNU/out/liuqin/macos-27.3-26C5035r/$CFG_DIR"
+          DMG="$PWD/UniXNU/out/ipsw/26C5035r/141-22233-021.dmg"
+          KC="$PWD/UniXNU/out/ipsw/26C5035r/kernelcache.decompressed"
+          mkdir -p pack-work/base pack-out
+          DEFCONFIG_NAME=$([ "${{ inputs.page_size }}" = "4k" ] && echo "liuqin_macos_4k_defconfig" || echo "liuqin_macos_defconfig")
+          VOL_UUID=$(sed -n 's/^CONFIG_XNU_OWNER_DATA_VOLUME_UUID="\([0-9A-F-]*\)"$/\1/p' "device/configs/$DEFCONFIG_NAME")
+          [ "${#VOL_UUID}" -eq 36 ] || { echo "ERROR: missing CONFIG_XNU_OWNER_DATA_VOLUME_UUID in $DEFCONFIG_NAME" >&2; exit 1; }
+          sudo /usr/bin/env PYTHONDONTWRITEBYTECODE=1 python3 UniXNU/scripts/make-macos-data-seed.py "$DMG" pack-work/blank.dbr \
+            --gib "${{ inputs.data_size_gib }}" --volume-uuid "$VOL_UUID" --skip-setup
+          python3 device/scripts/make-installer-seed.py UniXNU "$DMG" pack-work/blank.dbr pack-work/seed \
+            --from 12 --to "${{ inputs.seed_to_gib }}" --step 2
+          # Free extracted DMG/AEA bytes immediately while leaving 0-byte placeholders for make-installer-pack.py name checks.
+          for f in UniXNU/out/ipsw/26C5035r/*.dmg UniXNU/out/ipsw/26C5035r/*.aea; do
+            if [ -f "$f" ]; then
+              rm -f "$f"
+              touch "$f"
+            fi
+          done
+          df -h
+
+          EXTRA_ARGS=()
+          if [ "${{ inputs.gpu_turnip }}" = "1" ]; then
+            EXTRA_ARGS+=(--kernel-arg gpu-turnip=1)
+          fi
+          UNIXNU_DATA_RAMDISK="$PWD/pack-work/seed/seed.dbr" bash device/scripts/package.sh \
+            --ram "${{ inputs.ram }}" --os macos --page-size "${{ inputs.page_size }}" \
+            --touch-fw "${{ inputs.touch_fw }}" --data-gib "${{ inputs.data_size_gib }}" \
+            --gpu-backend m2v --uefi "$PWD/uefi-sheng" "${EXTRA_ARGS[@]}"
+
+          cp "$WORK/boot/boot.img" "$WORK/boot/boot.json" "$WORK/payload/payload.img" "$WORK/payload/payload.json" pack-work/base/
+          BOOT_SIZE=$(wc -c < "$WORK/boot/boot.img" | awk '{ print $1 }')
+          PAYLOAD_SIZE=$(wc -c < "$WORK/payload/payload.img" | awk '{ print $1 }')
+          python3 device/scripts/make-installer-pack.py "$WORK" \
+            --base pack-work/base --seed pack-work/seed --kernelcache "$KC" \
+            --ipsw "$IPSW_URL" --version "${{ inputs.version }}" \
+            "pack-out/${{ inputs.version }}"
+          python3 - <<PY
+          import json
+          from pathlib import Path
+          meta = {
+              "version": "${{ inputs.version }}",
+              "ram": "${{ inputs.ram }}",
+              "touch_fw": int("${{ inputs.touch_fw }}"),
+              "target_macos_gib": int("${{ inputs.target_macos_gib }}"),
+              "data_size_gib": int("${{ inputs.data_size_gib }}"),
+              "page_size": "${{ inputs.page_size }}",
+              "gpu_turnip": int("${{ inputs.gpu_turnip }}"),
+              "base_boot_bytes": int("$BOOT_SIZE"),
+              "base_payload_bytes": int("$PAYLOAD_SIZE"),
+          }
+          Path("pack-out/pack-meta.json").write_text(json.dumps(meta, indent=2) + "\n")
+          PY
+          # Save only EDK2 compressor sources needed by ubuntu-latest build-installer.py
+          EDK2_DIR=$(ls -d UniXNU/out/feeds/mu_basecore-* | head -n 1)
+          tar -C "$(dirname "$EDK2_DIR")" -cf pack-out/edk2-basetools.tar "$(basename "$EDK2_DIR")/BaseTools/Source/C" "$(basename "$EDK2_DIR")/MdePkg/Include"
+          df -h
+
+      - name: Upload temporary pack artifact (no Apple system/kernel images)
+        uses: actions/upload-artifact@v4
+        with:
+          name: temp-liuqin-pack-${{ inputs.ram }}-fw${{ inputs.touch_fw }}
+          path: pack-out/
+          retention-days: 1
+          if-no-files-found: error
+
+  assemble-ubuntu:
+    name: Assemble installer.img & KSU companion ZIP (ubuntu-latest)
+    needs: build-pack-macos
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: device
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ inputs.core_ref }}
+          path: UniXNU
+          submodules: false
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Download temporary pack artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: temp-liuqin-pack-${{ inputs.ram }}-fw${{ inputs.touch_fw }}
+          path: pack-in
+
+      - name: Install Linux cross-build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
+            clang lld llvm device-tree-compiler zstd dpkg make \
+            python3-fonttools bc bison flex libssl-dev libelf-dev dwarves f2fs-tools file unzip
+
+      - name: Compile static aarch64 f2fs-shrink & attempt f2fs.ko build
+        working-directory: device
+        run: |
+          set -euo pipefail
+          mkdir -p build/release build/ko
+          aarch64-linux-gnu-gcc -O2 -static -Wall -Wextra ../UniXNU/scripts/dual_sys/f2fs-shrink.c -o build/f2fs-shrink
+          file build/f2fs-shrink | grep -q 'statically linked'
+
+          # Extract v0.8.0 IKCFG_ST and build f2fs.ko (+ any =m deps) if source matches
+          python3 - <<'PY'
+          import hashlib, sys, tomllib, urllib.request, zlib
+          from pathlib import Path
+          sys.path.insert(0, 'scripts')
+          import start_image
+          pins = tomllib.loads(Path('installer/inputs.toml').read_text())
+          u = pins['ubuntu']
+          p = Path('/tmp/v080-installer.img')
+          urllib.request.urlretrieve(u['url'], p)
+          assert hashlib.sha256(p.read_bytes()).hexdigest() == u['sha256']
+          _, kernel, *_ = start_image.boot_parts(p.read_bytes())
+          raw = start_image.gunzip(kernel)[0]
+          s = raw.find(b'IKCFG_ST\x1f\x8b')
+          e = raw.find(b'IKCFG_ED', s + 8)
+          assert s != -1 and e != -1
+          Path('/tmp/v080.config').write_text(zlib.decompress(raw[s+8:e], 16 + zlib.MAX_WBITS).decode())
+          PY
+          mkdir -p /tmp/ksrc
+          git -C /tmp/ksrc init
+          git -C /tmp/ksrc remote add origin "$LIUQIN_KERNEL_REPO"
+          git -C /tmp/ksrc fetch --depth 1 origin "$LIUQIN_KERNEL_REF"
+          git -C /tmp/ksrc checkout FETCH_HEAD
+          cp /tmp/v080.config /tmp/ksrc/.config
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('/tmp/ksrc/.config')
+          lines = [l for l in p.read_text().splitlines() if not l.startswith('CONFIG_F2FS_FS') and not l.startswith('# CONFIG_F2FS_FS')]
+          lines += ['CONFIG_F2FS_FS=m', 'CONFIG_F2FS_STAT_FS=y', 'CONFIG_F2FS_FS_XATTR=y', 'CONFIG_F2FS_FS_POSIX_ACL=y', 'CONFIG_F2FS_FS_SECURITY=y']
+          p.write_text('\n'.join(lines) + '\n')
+          PY
+          make -C /tmp/ksrc ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+          make -C /tmp/ksrc ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" modules_prepare
+          make -C /tmp/ksrc ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- KBUILD_MODPOST_WARN=1 -j"$(nproc)" M=fs/f2fs modules
+          cp /tmp/ksrc/fs/f2fs/f2fs.ko build/ko/f2fs.ko
+
+      - name: Assemble installer.img, KSU companion ZIP, and enforce dual 192 MiB cap
+        working-directory: device
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/edk2
+          tar -C /tmp/edk2 -xf ../pack-in/edk2-basetools.tar
+          EDK2_DIR=$(ls -d /tmp/edk2/mu_basecore-* | head -n 1)
+
+          # Optional fsck.f2fs from Ubuntu arm64 pool is omitted unless cross-packaged; pass when present.
+          EXTRA_FLAGS=(--f2fs-ko build/ko/f2fs.ko --f2fs-shrink build/f2fs-shrink)
+          python3 scripts/build-installer.py \
+            --pack "../pack-in/${{ inputs.version }}" \
+            --edk2 "$EDK2_DIR" \
+            "${EXTRA_FLAGS[@]}" \
+            --changes "liuqin 8GB Tianma lossless dual-system cloud build (${{ inputs.version }})" \
+            build/release/installer.img
+
+          python3 scripts/build-ksu-module.py \
+            --f2fs-shrink build/f2fs-shrink \
+            --output build/release/liuqin-macos-ksu-companion.zip \
+            --manifest build/release/ksu-manifest.json
+
+          # Dual 192 MiB (201,326,592 B) hard size gate
+          python3 - <<'PY'
+          import hashlib, json, sys
+          from pathlib import Path
+          sys.path.insert(0, 'scripts')
+          import start_image
+
+          LIMIT = 201326592
+          inst = Path('build/release/installer.img')
+          inst_bytes = inst.stat().st_size
+          assert inst_bytes <= LIMIT, f'installer.img {inst_bytes} B exceeds 192 MiB ({LIMIT} B)'
+
+          pack_meta = json.loads(Path('../pack-in/pack-meta.json').read_text())
+          _, kernel, ramdisk, dtb, _ = start_image.boot_parts(inst.read_bytes())
+          combined_est = pack_meta['base_boot_bytes'] + len(kernel) + len(ramdisk) + len(dtb) + 16384
+          print(f'installer.img bytes: {inst_bytes} / {LIMIT}')
+          print(f'combined StartStage+macOS+installer upper bound: {combined_est} / {LIMIT}')
+          assert combined_est <= LIMIT, f'estimated combined boot image {combined_est} B exceeds 192 MiB ({LIMIT} B)'
+
+          ksu_zip = Path('build/release/liuqin-macos-ksu-companion.zip')
+          manifest = {
+              'schema_version': 1,
+              'device': 'liuqin',
+              'panel_id': 'm81_36_02_0a' if pack_meta['touch_fw'] == 1 else 'm81_42_02_0b',
+              'params': pack_meta,
+              'size_limit_bytes': LIMIT,
+              'combined_upper_bound_bytes': combined_est,
+              'hardware_verified': False,
+              'artifacts': {
+                  'installer.img': {'bytes': inst_bytes, 'sha256': hashlib.sha256(inst.read_bytes()).hexdigest()},
+                  'liuqin-macos-ksu-companion.zip': {'bytes': ksu_zip.stat().st_size, 'sha256': hashlib.sha256(ksu_zip.read_bytes()).hexdigest()},
+              },
+          }
+          Path('build/release/manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n')
+          PY
+          (cd build/release && sha256sum installer.img liuqin-macos-ksu-companion.zip manifest.json > SHA256SUMS && cat SHA256SUMS)
+
+      - name: Upload final zero-PC release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: liuqin-zero-pc-${{ inputs.ram }}-fw${{ inputs.touch_fw }}-${{ inputs.version }}
+          path: device/build/release/
+          retention-days: 14
+          if-no-files-found: error

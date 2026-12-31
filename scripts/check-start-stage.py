@@ -196,6 +196,7 @@ def main():
             images[f'pressed {wanted}'] = (dict(image=start_image.make(pressed, mac, droid, setup, None), config='androidboot.mode = "normal"\nandroidboot.a = "b"\n'), saying)
             touched = built(f'touched{wanted}', f'-DSTART_TEST_TOUCH={wanted}')
             images[f'touched {wanted}'] = (dict(image=start_image.make(touched, mac, droid, setup, None), config='androidboot.a = "b"\n'), saying)
+        images['dual-slot android'] = (dict(image=start_image.make(built('dual_android', '-DSTART_TEST_CHOICE=1'), mac, None, setup, None), config='androidboot.mode = "normal"\nandroidboot.a = "b"\n'), sayings[2])
         images['damaged installer'] = (dict(image=start_image.make(pressed, mac, droid, broken, None)), sayings[0])
         # What macOS asked for: the installer at once, with the word for it; nothing else in the two cells counts, and the key is waited for.
         for case, cells, stuck, saying in (('asked', '3,0xfc', 0, sayings[2]), ('not a pair', '3,3', 0, sayings[0]), ('empty', '0,0', 0, sayings[0]),
@@ -213,6 +214,8 @@ def main():
                 if key in ('pressed 2', 'touched 2'):
                     good = good and "line 'console=tty0 quiet'" in said and 'memory 80000000+60000000' in said and ':INSTALLRD' in said \
                         and 'androidboot.a = "b"' in said and 'slot_suffix=_b' in said
+                elif key == 'dual-slot android':
+                    good = good and "line 'console=tty0 quiet liuqin.wish=android'" in said and ':INSTALLRD' in said
                 elif key == 'asked':
                     good = good and "line 'console=tty0 quiet liuqin.wish=update'" in said and ':INSTALLRD' in said
                 elif key != 'plain' and said != 'still waiting':

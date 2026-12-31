@@ -152,7 +152,7 @@ def expand(pattern):
     return [head + name + tail for name in names.split(',')]
 
 
-def root(work, files, edk2, ubuntu_ramdisk):
+def root(work, files, edk2, ubuntu_ramdisk, *, f2fs_ko=None, extra_ko=(), f2fs_shrink=None, fsck_f2fs=None):
     """The installer's file system."""
     top = work / 'root'
     shutil.rmtree(top, ignore_errors=True)
@@ -223,6 +223,25 @@ def root(work, files, edk2, ubuntu_ramdisk):
     run(CROSS + 'gcc', '-O2', '-w', '-static', '-s', '-fshort-wchar', '-ffunction-sections', '-Wl,--gc-sections', '-o', top / 'usr/bin/TianoCompress',
         *(f'-I{folder}' for folder in (edk2 / 'MdePkg/Include/AArch64', edk2 / 'MdePkg/Include', tools / 'Include', tools / 'Common', tools / 'Include/Common')),
         *(tools / name for name in EDK2))
+    if f2fs_ko:
+        target = top / 'opt/installer/installer/f2fs.ko'
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(f2fs_ko, target)
+    for ko in extra_ko or ():
+        ko_path = Path(ko)
+        target = top / 'opt/installer/installer' / ko_path.name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ko_path, target)
+    if f2fs_shrink:
+        dst = top / 'usr/bin/f2fs-shrink'
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(f2fs_shrink, dst)
+        dst.chmod(0o755)
+    if fsck_f2fs:
+        dst = top / 'usr/bin/fsck.f2fs'
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(fsck_f2fs, dst)
+        dst.chmod(0o755)
     return top
 
 
@@ -277,6 +296,10 @@ def main():
     parser.add_argument('--linux-of', type=Path, metavar='INSTALLER.IMG')
     parser.add_argument('--inputs', type=Path)
     parser.add_argument('--work', type=Path, default=REPO / 'build/installer')
+    parser.add_argument('--f2fs-ko', type=Path, default=None, help='optional f2fs.ko built against installer kernel')
+    parser.add_argument('--extra-ko', type=Path, action='append', default=[], help='optional dependency .ko module(s)')
+    parser.add_argument('--f2fs-shrink', type=Path, default=None, help='optional static aarch64 f2fs-shrink binary')
+    parser.add_argument('--fsck-f2fs', type=Path, default=None, help='optional aarch64 fsck.f2fs binary')
     parser.add_argument('--level', type=int, default=19, help='of zstd; a lower one for a quick try')
     parser.add_argument('--changes', default='', help='what is new, in a line or two: the page that offers this version to an older one shows it')
     parser.add_argument('output', type=Path)
@@ -305,7 +328,7 @@ def main():
     page, kernel, ramdisk, dtb, _ = start_image.boot_parts(files['ubuntu'].read_bytes())
     image = start_image.gunzip(kernel)[0]
     ramdisk = subprocess.run(['zstd', '-dcq'] if ramdisk[:4] == b'\x28\xb5\x2f\xfd' else ['gzip', '-dc'], input=ramdisk, capture_output=True, check=True).stdout
-    top = root(args.work, files, args.edk2, ramdisk)
+    top = root(args.work, files, args.edk2, ramdisk, f2fs_ko=args.f2fs_ko, extra_ko=args.extra_ko, f2fs_shrink=args.f2fs_shrink, fsck_f2fs=args.fsck_f2fs)
 
     tree = args.work / 'installer.dtb'
     tree.write_bytes(dtb)

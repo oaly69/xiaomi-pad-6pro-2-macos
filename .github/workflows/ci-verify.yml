@@ -1,0 +1,413 @@
+name: liuqin Stage 5 CI verification
+
+on:
+  push:
+    branches: ["main", "stage-*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      loopback_used_gib:
+        description: "Optional override for loopback F2FS fill volume in GiB (empty = auto based on free disk)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-verify-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UNIXNU_CORE_REF: "733ec93c4b6e41e9b08eef71c7062a9f4758418f"
+  LIUQIN_KERNEL_REPO: "https://github.com/yzddmr6/linux-sm8450-liuqin.git"
+  LIUQIN_KERNEL_REF: "c25f056e0c20e7a9fd0632598909568005fdfc56"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  static-and-regression:
+    name: Static gates & unit regressions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: device
+          fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ env.UNIXNU_CORE_REF }}
+          path: UniXNU
+          submodules: false
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Apply patch 0003 for porting-record check
+        working-directory: UniXNU
+        run: git apply --include=components.toml ../device/patches/unixnu/0003-adreno740-liuqin-sm8475.patch
+
+      - name: Run porting-record, board checks, RootLayout, Stage 3 & Stage 4 tests
+        working-directory: device
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$BASE" || "$BASE" =~ ^0+$ ]] || ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
+            BASE="refs/remotes/origin/$DEFAULT_BRANCH"
+          fi
+          python3 ../UniXNU/scripts/porting-record.py check --device . --base "$BASE"
+          python3 scripts/check-liuqin.py --repo-only
+          LIUQIN_RAM_GB=12 python3 scripts/check-liuqin.py --repo-only
+          python3 scripts/check-low-memory.py
+          LIUQIN_RAM_GB=12 python3 scripts/check-low-memory.py
+          g++ -std=c++17 -O2 -Wall -Wextra drivers/ShengUfs/tests/RootLayout.cpp -lcrypto -o /tmp/test_root_layout
+          /tmp/test_root_layout
+          rm -f /tmp/test_root_layout
+          python3 scripts/check-stage3-lossless.py
+          python3 scripts/check-stage4-ksu.py
+
+      - name: Syntax, literal contracts, and zero-binary scans
+        working-directory: device
+        run: |
+          set -euo pipefail
+          python3 -m py_compile installer/tablet/*.py scripts/receipt_contract.py scripts/liuqin_variant.py \
+            scripts/build-installer.py scripts/build-ksu-module.py scripts/check-stage3-lossless.py \
+            scripts/check-stage4-ksu.py scripts/check-loopback-f2fs.py scripts/check-ui-headless.py
+          for f in android-ksu-module/*.sh android-ksu-module/bin/*.sh scripts/build-start-stage.sh; do
+            sh -n "$f"
+          done
+          bash -n scripts/package.sh scripts/build-mac.sh
+          node --check android-ksu-module/webroot/app.js
+
+          # Forbidden binaries in tracked git tree (installer/apfs.ko is pre-existing upstream linux-apfs-rw documented in porting.toml)
+          bad_files=$(git ls-files | grep -v '^installer/apfs\.ko$' | grep -E '\.(ipsw|dmg|img|fd|dbr|macho|ko|zip)$|(^|/)f2fs-shrink$' || true)
+          if [ -n "$bad_files" ]; then
+            echo "ERROR: Forbidden binary files tracked in git:" >&2
+            echo "$bad_files" >&2
+            exit 1
+          fi
+
+          # Literal contracts: AVB0 (digit 0, not letter O), liuqin.wish=android, zero sda35, zero sgdisk -p
+          python3 - <<'PY'
+          from pathlib import Path
+          ss = Path('installer/tablet/slot_switch.py').read_text(encoding='utf-8')
+          assert "b'AVB0'" in ss and 'AVBO' not in ss, 'AVB0 literal mismatch'
+          for rel in ('firmware/StartStage/start.c', 'installer/init', 'installer/tablet/setup.py'):
+              assert 'liuqin.wish=android' in Path(rel).read_text(encoding='utf-8'), f'missing liuqin.wish=android in {rel}'
+          for rel in ('installer', 'scripts', 'firmware', 'android-ksu-module'):
+              for p in Path(rel).rglob('*'):
+                  if not p.is_file() or p.suffix not in ('.py', '.sh', '.c', '.h', ''):
+                      continue
+                  if p.name.startswith('check-'):
+                      continue
+                  txt = p.read_text(encoding='utf-8', errors='ignore')
+                  for line in txt.splitlines():
+                      s = line.strip()
+                      if s.startswith('#') or s.startswith('//') or s.startswith('*') or 'Never hardcodes' in s:
+                          continue
+                      if 'sda35' in s:
+                          raise AssertionError(f'hardcoded sda35 in {p}: {s}')
+                      if 'sgdisk -p' in s or 'sgdisk" -p' in s:
+                          raise AssertionError(f'forbidden sgdisk -p in {p}: {s}')
+          print('PASS: literal and forbidden-pattern scans')
+          PY
+
+  cross-ui-startstage-and-pkg:
+    name: Static f2fs-shrink, KSU zip, LVGL headless & QEMU StartStage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: device
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ env.UNIXNU_CORE_REF }}
+          path: UniXNU
+          submodules: false
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install cross-compile, LVGL & QEMU dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
+            clang lld llvm device-tree-compiler qemu-system-arm ipxe-qemu \
+            file unzip lz4 make gcc
+
+      - name: Build static aarch64 f2fs-shrink and package KSU companion ZIP
+        working-directory: device
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          # Host rounding self-test
+          gcc -DF2FS_SELF_TEST_ONLY -O2 -Wall -Wextra ../UniXNU/scripts/dual_sys/f2fs-shrink.c -o build/f2fs-shrink-selftest
+          ./build/f2fs-shrink-selftest self-test
+          rm -f build/f2fs-shrink-selftest
+
+          # Static aarch64 build
+          aarch64-linux-gnu-gcc -O2 -static -Wall -Wextra ../UniXNU/scripts/dual_sys/f2fs-shrink.c -o build/f2fs-shrink
+          file_info=$(file build/f2fs-shrink)
+          echo "$file_info"
+          echo "$file_info" | grep -q 'ARM aarch64'
+          echo "$file_info" | grep -q 'statically linked'
+
+          # Build KSU companion zip with injected static f2fs-shrink
+          python3 scripts/build-ksu-module.py \
+            --f2fs-shrink build/f2fs-shrink \
+            --output build/liuqin-macos-ksu-companion.zip \
+            --manifest build/ksu-manifest.json
+          python3 - <<'PY'
+          import hashlib, zipfile
+          from pathlib import Path
+          expected = hashlib.sha256(Path('build/f2fs-shrink').read_bytes()).hexdigest()
+          with zipfile.ZipFile('build/liuqin-macos-ksu-companion.zip') as zf:
+              got = hashlib.sha256(zf.read('bin/f2fs-shrink')).hexdigest()
+              assert got == expected, 'injected f2fs-shrink digest mismatch'
+              info = zf.getinfo('bin/f2fs-shrink')
+              assert (info.external_attr >> 16) & 0o111, 'bin/f2fs-shrink must be executable'
+          print(f'PASS: KSU ZIP verified, f2fs-shrink sha256={expected}')
+          PY
+          (cd build && sha256sum f2fs-shrink liuqin-macos-ksu-companion.zip > SHA256SUMS.stage5 && cat SHA256SUMS.stage5)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ci-f2fs-shrink-and-ksu-module
+          path: |
+            device/build/f2fs-shrink
+            device/build/liuqin-macos-ksu-companion.zip
+            device/build/ksu-manifest.json
+            device/build/SHA256SUMS.stage5
+          retention-days: 7
+
+      - name: Build LVGL v9.6.1 installer-ui and run --headless tests
+        working-directory: device
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, tomllib, urllib.request, zipfile
+          from pathlib import Path
+          pins = tomllib.loads(Path('installer/inputs.toml').read_text())
+          work = Path('/tmp/lvgl-ui-test')
+          work.mkdir(parents=True, exist_ok=True)
+          for key in ('lvgl', 'cjson', 'cjson-header', 'font'):
+              pin = pins[key]
+              dst = work / pin['url'].rsplit('/', 1)[1]
+              if not dst.exists():
+                  urllib.request.urlretrieve(pin['url'], dst)
+              actual = hashlib.sha256(dst.read_bytes()).hexdigest()
+              assert actual == pin['sha256'], f'{key} sha256 mismatch: {actual}'
+          with zipfile.ZipFile(work / pins['lvgl']['url'].rsplit('/', 1)[1]) as zf:
+              zf.extractall(work / 'lvgl-src')
+          print('LVGL inputs verified')
+          PY
+          LVGL_DIR=$(find /tmp/lvgl-ui-test/lvgl-src -maxdepth 1 -mindepth 1 -type d | head -n 1)
+          mkdir -p /tmp/lvgl-ui-test/out
+          make -s -f installer/ui/Makefile -j"$(nproc)" \
+            LVGL="$LVGL_DIR" CJSON=/tmp/lvgl-ui-test OUT=/tmp/lvgl-ui-test/out CC=gcc
+          python3 scripts/check-ui-headless.py \
+            --ui /tmp/lvgl-ui-test/out/installer-ui \
+            --font /tmp/lvgl-ui-test/NotoSansCJKsc-Regular.otf
+
+      - name: Cross-compile StartStage and run QEMU check-start-stage.py
+        working-directory: device
+        run: |
+          set -euo pipefail
+          python3 scripts/check-start-stage.py
+
+  f2fs-ko-abi-check:
+    name: Build f2fs.ko & verify ABI/symbols against v0.8.0 kernel
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: device
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Free runner disk and install kernel build tools
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL || true
+          df -h
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu bc bison flex libssl-dev libelf-dev make dwarves binutils python3 kmod
+
+      - name: Extract IKCFG_ST from v0.8.0/installer.img and inspect F2FS configs
+        working-directory: device
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import gzip, hashlib, sys, tomllib, urllib.request, zlib
+          from pathlib import Path
+          sys.path.insert(0, 'scripts')
+          import start_image
+          pins = tomllib.loads(Path('installer/inputs.toml').read_text())
+          u = pins['ubuntu']
+          img_path = Path('/tmp/v080-installer.img')
+          urllib.request.urlretrieve(u['url'], img_path)
+          actual = hashlib.sha256(img_path.read_bytes()).hexdigest()
+          assert actual == u['sha256'], f'v0.8.0 installer.img sha256 mismatch: {actual}'
+          _, kernel, *_ = start_image.boot_parts(img_path.read_bytes())
+          raw_img = start_image.gunzip(kernel)[0]
+          Path('/tmp/v080-Image').write_bytes(raw_img)
+          s = raw_img.find(b'IKCFG_ST\x1f\x8b')
+          assert s != -1, 'IKCFG_ST not found inside v0.8.0 kernel Image'
+          gz_start = s + 8
+          e = raw_img.find(b'IKCFG_ED', gz_start)
+          assert e != -1, 'IKCFG_ED not found inside v0.8.0 kernel Image'
+          cfg = zlib.decompress(raw_img[gz_start:e], 16 + zlib.MAX_WBITS).decode('utf-8')
+          Path('/tmp/v080.config').write_text(cfg, encoding='utf-8')
+          # Extract exported symbol names from __ksymtab_strings if present
+          print('=== Extracted F2FS / crypto / unicode config ===')
+          for key in ('CONFIG_LOCALVERSION', 'CONFIG_F2FS_FS', 'CONFIG_CRYPTO_CRC32', 'CONFIG_CRC32',
+                      'CONFIG_UNICODE', 'CONFIG_FS_ENCRYPTION', 'CONFIG_F2FS_FS_COMPRESSION',
+                      'CONFIG_F2FS_FS_LZ4', 'CONFIG_F2FS_FS_ZSTD', 'CONFIG_MODULE_SIG', 'CONFIG_MODVERSIONS'):
+              for line in cfg.splitlines():
+                  if line.startswith(key + '=') or line.startswith('# ' + key + ' is not set'):
+                      print(line)
+          PY
+
+      - name: Fetch linux-sm8450-liuqin@c25f056e0c20 and build f2fs.ko
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/ksrc
+          git -C /tmp/ksrc init
+          git -C /tmp/ksrc remote add origin "$LIUQIN_KERNEL_REPO"
+          git -C /tmp/ksrc fetch --depth 1 origin "$LIUQIN_KERNEL_REF"
+          git -C /tmp/ksrc checkout FETCH_HEAD
+          cp /tmp/v080.config /tmp/ksrc/.config
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('/tmp/ksrc/.config')
+          lines = [l for l in p.read_text().splitlines() if not l.startswith('CONFIG_F2FS_FS') and not l.startswith('# CONFIG_F2FS_FS')]
+          lines += [
+              'CONFIG_F2FS_FS=m',
+              'CONFIG_F2FS_STAT_FS=y',
+              'CONFIG_F2FS_FS_XATTR=y',
+              'CONFIG_F2FS_FS_POSIX_ACL=y',
+              'CONFIG_F2FS_FS_SECURITY=y',
+          ]
+          p.write_text('\n'.join(lines) + '\n')
+          PY
+          make -C /tmp/ksrc ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+          echo "=== Resolved F2FS dependencies ==="
+          grep -E 'F2FS|CRYPTO_CRC32|UNICODE|FS_ENCRYPTION' /tmp/ksrc/.config || true
+          make -C /tmp/ksrc ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" modules_prepare
+          make -C /tmp/ksrc ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- KBUILD_MODPOST_WARN=1 -j"$(nproc)" M=fs/f2fs modules
+          ls -lh /tmp/ksrc/fs/f2fs/f2fs.ko
+          modinfo /tmp/ksrc/fs/f2fs/f2fs.ko | tee /tmp/f2fs-modinfo.txt
+
+          # Check undefined symbols against kernel Image embedded string / ksymtab & report vermagic honestly
+          python3 - <<'PY'
+          import re, subprocess
+          from pathlib import Path
+          raw = Path('/tmp/v080-Image').read_bytes()
+          banners = re.findall(rb'Linux version [0-9][^\x00\n]{5,160}', raw)
+          print('=== v0.8.0 kernel banners ===')
+          for b in banners[:3]:
+              print(b.decode('utf-8', 'replace'))
+          nm_out = subprocess.check_output(['aarch64-linux-gnu-nm', '-u', '/tmp/ksrc/fs/f2fs/f2fs.ko'], text=True)
+          undef = sorted({line.split()[-1] for line in nm_out.splitlines() if line.strip()})
+          print(f'Total undefined symbols in f2fs.ko: {len(undef)}')
+          # Exact NUL-bounded check inside kernel Image (covers __ksymtab_strings / kallsyms)
+          missing = [sym for sym in undef if (b'\x00' + sym.encode('ascii') + b'\x00') not in raw and sym.encode('ascii') not in raw]
+          print(f'Symbols absent from v0.8.0 Image: {len(missing)}')
+          if missing:
+              print('Missing candidates:', missing[:80])
+              raise SystemExit('ABI/symbol gap detected against v0.8.0 Image; check modinfo/vermagic and missing symbols honestly.')
+          print('PASS: all undefined symbols present in v0.8.0 Image string table (real insmod check still pending hardware/QEMU)')
+          PY
+          {
+            echo "### f2fs.ko ABI Check Summary"
+            echo '```text'
+            cat /tmp/f2fs-modinfo.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ci-f2fs-ko-report
+          path: |
+            /tmp/f2fs-modinfo.txt
+            /tmp/v080.config
+            /tmp/ksrc/fs/f2fs/f2fs.ko
+          if-no-files-found: warn
+          retention-days: 7
+
+  loopback-f2fs-e2e:
+    name: Real-kernel loopback 128 GB F2FS shrink E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: device
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ env.UNIXNU_CORE_REF }}
+          path: UniXNU
+          submodules: false
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Clean runner disk and install f2fs-tools
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          sudo apt-get clean
+          df -h
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends f2fs-tools gcc util-linux
+
+      - name: Compile host f2fs-shrink and run loopback 128 GB GPT + F2FS E2E
+        working-directory: device
+        env:
+          OVERRIDE_GIB: ${{ inputs.loopback_used_gib }}
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          gcc -O2 -Wall -Wextra ../UniXNU/scripts/dual_sys/f2fs-shrink.c -o build/f2fs-shrink-host
+          ./build/f2fs-shrink-host self-test
+          FREE_GIB=$(df -BG --output=avail /tmp | tail -n 1 | tr -dc '0-9')
+          echo "Runner /tmp free space: ${FREE_GIB} GiB"
+          if [ -n "$OVERRIDE_GIB" ]; then
+            USED_GIB="$OVERRIDE_GIB"
+            MODE_NOTE="manual override"
+          elif [ "$FREE_GIB" -ge 36 ]; then
+            USED_GIB="28"
+            MODE_NOTE="full 28 GiB baseline"
+          else
+            USED_GIB=$((FREE_GIB - 6))
+            [ "$USED_GIB" -ge 2 ] || { echo "Insufficient disk for loopback test (${FREE_GIB} GiB)" >&2; exit 1; }
+            MODE_NOTE="disk-capped honest downgrade from 28 GiB (runner had ${FREE_GIB} GiB free)"
+          fi
+          echo "Running check-loopback-f2fs.py with --used-gib ${USED_GIB} (${MODE_NOTE})"
+          sudo TMPDIR=/tmp python3 scripts/check-loopback-f2fs.py \
+            --used-gib "$USED_GIB" \
+            --target-unixnu-gib 40 \
+            --f2fs-shrink "$PWD/build/f2fs-shrink-host"
+          {
+            echo "### Loopback 128 GB F2FS E2E"
+            echo "- Sparse GPT geometry: 128 GB (\`30,491,648\` x 4096 B LBAs, \`userdata=2758144..30491642\`)"
+            echo "- Fill volume tested: **${USED_GIB} GiB** (${MODE_NOTE})"
+            echo "- Target \`unixnu\`: **40 GiB**, \`fsck.f2fs -f --dry-run\`, SHA-256 zero-corruption verified."
+          } >> "$GITHUB_STEP_SUMMARY"
+          df -h

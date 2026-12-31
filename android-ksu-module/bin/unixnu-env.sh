@@ -9,6 +9,40 @@
 # - sgdisk must ALWAYS use --print / --backup (never -p).
 # - All byte/LBA math > 1 GiB uses awk (53-bit exact integers) to avoid 32-bit shell overflow.
 
+# Prefer KernelSU's bundled BusyBox applets when MIUI 14 Toybox lacks awk or differs on gzip/od/head/stat flags.
+if [ "${UNIXNU_DISABLE_KSU_BIN:-0}" != "1" ] && [ -d /data/adb/ksu/bin ]; then
+  case ":$PATH:" in
+    *:/data/adb/ksu/bin:*) ;;
+    *) PATH="/data/adb/ksu/bin:$PATH"; export PATH ;;
+  esac
+fi
+if [ "${UNIXNU_DISABLE_KSU_BIN:-0}" != "1" ] && [ -x /data/adb/ksu/bin/busybox ]; then
+  UNIXNU_BUSYBOX="${UNIXNU_BUSYBOX:-/data/adb/ksu/bin/busybox}"
+else
+  UNIXNU_BUSYBOX="${UNIXNU_BUSYBOX:-}"
+fi
+
+ux_run_applet() {
+  _applet="$1"
+  shift
+  if command -v "$_applet" >/dev/null 2>&1; then
+    "$_applet" "$@"
+  elif [ -n "$UNIXNU_BUSYBOX" ] && [ -x "$UNIXNU_BUSYBOX" ]; then
+    "$UNIXNU_BUSYBOX" "$_applet" "$@"
+  else
+    echo "missing applet: $_applet" >&2
+    return 127
+  fi
+}
+
+ux_awk() { ux_run_applet awk "$@"; }
+ux_gzip() { ux_run_applet gzip "$@"; }
+ux_od() { ux_run_applet od "$@"; }
+ux_head() { ux_run_applet head "$@"; }
+ux_sha256sum() { ux_run_applet sha256sum "$@"; }
+ux_stat() { ux_run_applet stat "$@"; }
+ux_sync() { ux_run_applet sync "$@"; }
+
 UNIXNU_MODDIR="${UNIXNU_MODDIR:-$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)}"
 UNIXNU_STATE_DIR="${UNIXNU_DATA_ADB:-/data/adb/unixnu_companion}"
 UNIXNU_META_DIR="${UNIXNU_METADATA_DIR:-/metadata/unixnu_dual_sys}"

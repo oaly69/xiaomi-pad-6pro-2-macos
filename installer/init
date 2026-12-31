@@ -14,7 +14,14 @@ mount -t pstore pstore /sys/fs/pstore 2>/dev/null
 exec </dev/console >/run/init.log 2>&1
 ip link set lo up
 
-# Load F2FS kernel module when present (Mode 1 lossless F2FS shrink on 6.17.0-rc1-liuqin).
+# Load optional F2FS dependency modules and f2fs.ko when present (Mode 1 lossless F2FS shrink on 6.17.0-rc1-liuqin).
+for ko in /opt/installer/installer/*.ko; do
+    [ -f "$ko" ] || continue
+    case "${ko##*/}" in
+        apfs.ko|f2fs.ko) continue ;;
+    esac
+    insmod "$ko" || echo "warn: failed to load $ko"
+done
 if [ -f /opt/installer/installer/f2fs.ko ]; then
     insmod /opt/installer/installer/f2fs.ko || echo "warn: failed to load f2fs.ko"
 fi
