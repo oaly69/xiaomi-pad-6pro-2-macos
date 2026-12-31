@@ -1,11 +1,11 @@
 #!/bin/sh
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# The first program of the installer's Linux. Everything it needs is in memory; nothing of the storage is mounted.
+# First program of the installer's Linux. Everything it needs runs from memory; storage is not mounted by default.
 export PATH=/usr/bin:/usr/sbin:/bin:/sbin LC_ALL=C.UTF-8 HOME=/run
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev 2>/dev/null
-mkdir -p /run /tmp /dev/shm /dev/pts
+mkdir -p /run /tmp /dev/shm /dev/pts /data /metadata
 mount -t tmpfs -o size=75% tmpfs /run
 mount -t tmpfs -o size=50% tmpfs /tmp
 mount -t tmpfs tmpfs /dev/shm
@@ -14,14 +14,30 @@ mount -t pstore pstore /sys/fs/pstore 2>/dev/null
 exec </dev/console >/run/init.log 2>&1
 ip link set lo up
 
-# The backlight comes up at its full brightness.
+# Load F2FS kernel module when present (Mode 1 lossless F2FS shrink on 6.17.0-rc1-liuqin).
+if [ -f /opt/installer/installer/f2fs.ko ]; then
+    insmod /opt/installer/installer/f2fs.ko || echo "warn: failed to load f2fs.ko"
+fi
+
+# Fast dual-slot Android return triggered by StartStage when Android (Volume Down / card) is selected
+# without an inline Android kernel in the macOS slot.
+if grep -qw 'liuqin.wish=android' /proc/cmdline 2>/dev/null; then
+    i=0
+    until [ -e /dev/block/by-name/boot_a ] || [ -e /dev/block/by-name/boot_b ] || [ -d /sys/class/block/sd* ] || [ $i -ge 40 ]; do
+        i=$((i+1))
+        sleep 0.25
+    done
+    python3 -B -u /opt/installer/installer/tablet/slot_switch.py --to-android --reboot >>/run/installer.log 2>&1
+fi
+
+# Set comfortable panel brightness (40%).
 (
     i=0
     until set -- /sys/class/backlight/*/brightness; [ -e "$1" ] || [ $i -ge 60 ]; do i=$((i+1)); sleep 0.5; done
     for light; do echo $(($(cat "${light%/*}/max_brightness") * 2 / 5)) >"$light"; done
 ) &
 
-# A serial line over USB: a shell for a computer that is plugged in, and /run/installer.log.
+# USB ACM diagnostic serial console when plugged into a host.
 usb() {
     mount -t configfs configfs /sys/kernel/config || return
     g=/sys/kernel/config/usb_gadget/installer
@@ -45,18 +61,20 @@ usb &
 
 i=0
 until [ -e /dev/fb0 ] || [ $i -ge 60 ]; do i=$((i+1)); sleep 0.25; done
-# A Tianma panel has a touch firmware of its own; with the other one left and right are exchanged. The driver reads the file each time the
-# panel comes on, so here it only has to find the right one under the name in the device tree.
+# Default to Tianma touch firmware (touch-fw=1, novatek_nt36532_m81_fw_tm.bin) unless CSOT (m81_42_02_0b) is explicitly reported.
+# Never silently swap Tianma firmware onto CSOT hardware: setup.py will hard-block CSOT on Tianma-locked builds.
 touch=/usr/lib/firmware/novatek/liuqin/novatek_nt36532_m81_fw
-if cat /proc/cmdline /proc/device-tree/chosen/bootargs /proc/device-tree/chosen/liuqin,abl-bootargs /proc/device-tree/chosen/liuqin,abl-bootconfig 2>/dev/null |
-    tr '\0' ' ' | grep -q 'dsi_display0.*m81_36_02_0a'; then cp ${touch}_tm.bin ${touch}_csot.bin; fi
-# After the start page the panel stays black when Linux starts it for the first time, though its picture is sent without an error, and
-# shows it when it is turned off and on again (reports/installer-runs.md). The touch driver begins with the panel: it finishes first.
+if ! cat /proc/cmdline /proc/bootconfig /proc/device-tree/chosen/bootargs /proc/device-tree/chosen/liuqin,abl-bootargs /proc/device-tree/chosen/liuqin,abl-bootconfig 2>/dev/null |
+    tr '\0' ' ' | grep -q 'dsi_display0.*m81_42_02_0b'; then
+    [ -f "${touch}_tm.bin" ] && cp "${touch}_tm.bin" "${touch}_csot.bin"
+fi
+# Wake the panel cleanly after StartStage and keep blanking disabled during installation.
 sleep 1
 echo 4 >/sys/class/graphics/fb0/blank
 sleep 2
 echo 0 >/sys/class/graphics/fb0/blank
 while :; do
+    echo 0 >/sys/class/graphics/fb0/blank 2>/dev/null || true
     python3 -B -u /opt/installer/installer/tablet/setup.py >>/run/installer.log 2>&1
     sleep 2
 done

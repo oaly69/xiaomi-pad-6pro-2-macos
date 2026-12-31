@@ -309,9 +309,12 @@ static int setup(struct entry *entry, const uint8_t *given, const char *wish) {
 struct entry start_main(uint64_t fdt, uint64_t base) {
   struct entry entry = {base + start_table.macos.at, fdt};
   if (start_table.magic != START_MAGIC) return entry;
+  const int has_inline_android = inside(&start_table.android);
+  const int has_setup = inside(&start_table.linux) && inside(&start_table.initrd) && inside(&start_table.dtb);
+  const int dual_slot_android = !has_inline_android && has_setup;
   unsigned have = 1u << SM_MACOS;
-  if (inside(&start_table.android)) have |= 1u << SM_ANDROID;
-  if (inside(&start_table.linux) && inside(&start_table.initrd) && inside(&start_table.dtb)) have |= 1u << SM_SETUP;
+  if (has_inline_android || dual_slot_android) have |= 1u << SM_ANDROID;
+  if (has_setup) have |= 1u << SM_SETUP;
   if (have == 1u << SM_MACOS) return entry;   // nothing to choose from
 
   map(base, (uintptr_t)stage_end - base, WRITE_BACK);
@@ -326,7 +329,7 @@ struct entry start_main(uint64_t fdt, uint64_t base) {
   if (!fdt_bytes(given)) given = NULL;
 
   uint32_t bytes = 0, more = 0;
-  if (given && have & 1u << SM_ANDROID) {
+  if (given && has_inline_android) {
     const char *config = boot_config(given, &bytes), *line = (const char *)property(given, "chosen", "bootargs", &more);
     if ((charging(config, bytes) || charging(line, more)) && android(&entry)) return entry;
   }
@@ -356,7 +359,14 @@ struct entry start_main(uint64_t fdt, uint64_t base) {
   }
   static const struct sm_picture *const said[SM_SYSTEMS] = {&smNoteMacos, &smNoteAndroid, &smNoteSetup};
   sm_draw(&panel, said[state.chosen]);
-  if ((state.chosen == SM_ANDROID && !android(&entry)) || (state.chosen == SM_SETUP && !setup(&entry, given, asked < 0 ? "" : " liuqin.wish=update"))) {
+  int ok = 1;
+  if (state.chosen == SM_ANDROID) {
+    if (dual_slot_android) ok = setup(&entry, given, " liuqin.wish=android");
+    else ok = android(&entry);
+  } else if (state.chosen == SM_SETUP) {
+    ok = setup(&entry, given, asked < 0 ? "" : " liuqin.wish=update");
+  }
+  if (!ok) {
     sm_draw(&panel, &smNoteFailed);
     for (next = ticks() + 3 * hertz; ticks() < next;) {}
     entry.at = base + start_table.macos.at; entry.fdt = fdt;

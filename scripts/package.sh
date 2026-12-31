@@ -163,12 +163,20 @@ export UNIXNU_PAGE_SIZE="$PAGE_SIZE_BYTES"
 export UNIXNU_GPU_BACKEND="$GPU_BACKEND"
 export UNIXNU_UNIQUE_CHIP_ID="${UNIXNU_UNIQUE_CHIP_ID:-00000001}"
 export LIUQIN_RAM_GB="${RAM_LABEL%gb}"
-[ -n "$TOUCH_FW_RAW" ] && export LIUQIN_TOUCH_FW="$TOUCH_FW_RAW"
-[ -n "$DATA_GIB_RAW" ] && export LIUQIN_DATA_GIB="$DATA_GIB_RAW"
+if [ -n "$TOUCH_FW_RAW" ]; then
+  export LIUQIN_TOUCH_FW="$TOUCH_FW_RAW"
+fi
+if [ -n "$DATA_GIB_RAW" ]; then
+  export LIUQIN_DATA_GIB="$DATA_GIB_RAW"
+fi
 export UNIXNU_ROOT="$ROOT"
 VARIANT_ARGS=(--ram "$LIUQIN_RAM_GB" --prepare "$DEVICE/build/liuqin-device-${RAM_LABEL}")
-[ -n "$TOUCH_FW_RAW" ] && VARIANT_ARGS+=(--touch-fw "$TOUCH_FW_RAW")
-[ -n "$DATA_GIB_RAW" ] && VARIANT_ARGS+=(--data-gib "$DATA_GIB_RAW")
+if [ -n "$TOUCH_FW_RAW" ]; then
+  VARIANT_ARGS+=(--touch-fw "$TOUCH_FW_RAW")
+fi
+if [ -n "$DATA_GIB_RAW" ]; then
+  VARIANT_ARGS+=(--data-gib "$DATA_GIB_RAW")
+fi
 BUILD_DEVICE=$(python3 "$DEVICE/scripts/liuqin_variant.py" "${VARIANT_ARGS[@]}")
 export UNIXNU_DEVICE="$BUILD_DEVICE"
 # Apple's original kernel cache for the prelink step: the copy that the release step extracts from the IPSW.

@@ -115,7 +115,7 @@
 3. **One-Shot 防死循环（Disarm-Before-Run）与失败放行（Fail-Open）机制**：
    - 当用户在 KernelSU WebUI 配置好目标大小并预约重启缩容时，模块写入一次性请求文件 `/data/adb/unixnu_companion/pending_shrink.json`：
      1) **先撤防再执行（Disarm-Before-Run）**：开机早期脚本（`/data` 已解密挂载、Zygote/应用大规模写入前）一旦检测到 `pending_shrink.json`，**第一步立刻将其原子 `mv` 为 `attempted_shrink.json` 并 `fsync` 目录**，随后才调用 `f2fs-shrink`。即便缩容途中遭遇内核崩溃或强制断电，**下次开机因 `pending_shrink.json` 已不存在，绝不会再次触发缩容，100% 杜绝无限重启死循环**。
-     2) **凭证落盘与 SELinux 合规**：仅当 `f2fs-shrink` 返回 `0` 且二次 `probe` 确认 `/dev/block/dm-*` 的 F2FS `block_count * 4096 <= target_userdata_bytes` 时，才在 `/metadata/unixnu_dual_sys/shrink_receipt.json`（实测可用 `58 MiB`，显式执行 `chcon u:object_r:metadata_file:s0` 适配 `SELinux Enforcing`）写入包含裸 `sda35` 当前 LBA 范围、头部密文 SHA-256、新 `userdata` 目标扇区数与 CRC 的签名凭证，并调用 `bootctl set-active-boot-slot` 切入已刷好且读回校验通过的 `installer.img` 槽位后自动重启。
+     2) **凭证落盘与 SELinux 合规**：仅当 `f2fs-shrink` 返回 `0` 且二次 `probe` 确认 `/dev/block/dm-*` 的 F2FS `block_count * 4096 <= target_userdata_bytes` 时，才在 `/metadata/unixnu_dual_sys/shrink_receipt.json`（实测可用 `58 MiB`，显式执行 `chcon u:object_r:metadata_file:s0` 适配 `SELinux Enforcing`）写入包含裸 `userdata` 当前 LBA 范围、紧凑 `8 KiB` 头部密文 SHA-256、新 `userdata` 目标扇区数与 CRC 的校验凭证，并调用 `bootctl set-active-boot-slot` 切入已刷好且读回校验通过的 `installer.img` 槽位后自动重启。
      3) **失败无损放行（Fail-Open Boot Continuation）**：若任一前置条件不满足、`f2fs-shrink` 返回非零或超时，立即将错误详情写入状态文件，**不写成功 Receipt、不改启动槽位，脚本以 `exit 0` 正常结束**，平板直接继续启动进入原 MIUI 14 桌面。
 
 ### 4.3 端侧工具链与内核模块兼容规则

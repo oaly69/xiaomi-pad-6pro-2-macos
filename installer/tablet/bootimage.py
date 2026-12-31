@@ -176,21 +176,27 @@ def build(pack, volume, seed, number, android, installer, touch, report=lambda d
     return start_image.make(stage, (raw, pack.part('tail.dtb'), pack.part('page.bin')), android, installer, about, level=6)
 
 
-def write(device, image):
-    """Write the boot partition and read it back; the old content returns if that fails."""
-    need(len(image) <= BOOT_BYTES, 'the boot image is too large')
+def write(device, image, *, max_bytes=BOOT_BYTES):
+    """Write the boot partition and read it back; enforces partition size cap and rolls back on failure."""
+    from disk import block_size_bytes
+    part_bytes = block_size_bytes(device)
+    limit = min(int(max_bytes), part_bytes) if max_bytes else part_bytes
+    need(len(image) <= limit, f'the boot image ({len(image)} B) exceeds partition limit ({limit} B)')
+    need(part_bytes > 0 and part_bytes <= BOOT_BYTES, f'unexpected boot partition size: {part_bytes} B')
     fd = os.open(device, os.O_RDWR)
     try:
-        need(os.lseek(fd, 0, os.SEEK_END) == BOOT_BYTES, 'the boot partition has another size than on a Xiaomi Pad 6 Pro')
         from system import read_all, write_all
-        old = read_all(fd, BOOT_BYTES, 0)
+        old = read_all(fd, part_bytes, 0)
 
         def put(data):
-            data = data.ljust(BOOT_BYTES, b'\0')
-            write_all(fd, data, 0)
+            padded = data.ljust(part_bytes, b'\0')
+            write_all(fd, padded, 0)
             os.fsync(fd)
-            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-            need(read_all(fd, BOOT_BYTES, 0) == data, 'the boot partition does not read back as it was written')
+            try:
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            except OSError:
+                pass
+            need(read_all(fd, part_bytes, 0) == padded, 'the boot partition does not read back as it was written')
         try:
             put(image)
         except Exception:

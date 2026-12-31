@@ -229,7 +229,14 @@ def root(work, files, edk2, ubuntu_ramdisk):
 def programs():
     """The installer itself, in the layout of the repository: what of its files is not compiled."""
     files = [p.relative_to(REPO) for p in sorted((REPO / 'installer/tablet').rglob('*')) if p.is_file() and '__pycache__' not in p.parts]
-    found = {f'{PROGRAMS}/{name}': entry(REPO / name) for name in (*files, 'installer/apfs.ko', 'installer/udhcpc.script', 'scripts/start_image.py')}
+    extras = (
+        'installer/apfs.ko',
+        'installer/udhcpc.script',
+        'scripts/start_image.py',
+        'scripts/liuqin_variant.py',
+        'configs/liuqin_8g_tianma_lossless.toml',
+    )
+    found = {f'{PROGRAMS}/{name}': entry(REPO / name) for name in (*files, *extras)}
     for name in ('etc/udhcpc.script', 'init'):
         found[name] = (0o100755, (REPO / 'installer' / Path(name).name).read_bytes())
     return found
