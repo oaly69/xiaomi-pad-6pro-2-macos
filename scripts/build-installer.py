@@ -234,6 +234,7 @@ def programs():
         'installer/udhcpc.script',
         'scripts/start_image.py',
         'scripts/liuqin_variant.py',
+        'scripts/receipt_contract.py',
         'configs/liuqin_8g_tianma_lossless.toml',
     )
     found = {f'{PROGRAMS}/{name}': entry(REPO / name) for name in (*files, *extras)}

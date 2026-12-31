@@ -1,0 +1,6 @@
+id=unixnu_liuqin_companion
+name=UniXNU macOS 双系统伴侣（小米平板 6 Pro 天马 8GB）
+version=v0.4.10-stage4
+versionCode=400
+author=UniXNU-liuqin
+description=Xiaomi Pad 6 Pro (liuqin, 8GB/128GB, Tianma m81_36_02_0a, touch-fw=1) 无电脑无损双系统 KernelSU 伴侣模块与离线 WebUI。支持前置体检、强制备份、空闲槽位安全刷入 installer.img、模式 2 早期安全缩容预约与日常切槽。

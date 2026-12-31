@@ -19,59 +19,47 @@ import os
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
-import zlib
 from dataclasses import dataclass, asdict
 from datetime import datetime, timezone
 from pathlib import Path
+
+_HERE = Path(__file__).resolve().parent
+for _cand in (_HERE.parents[1] / 'scripts', _HERE.parent):
+    if (_cand / 'receipt_contract.py').is_file() and str(_cand) not in sys.path:
+        sys.path.insert(0, str(_cand))
+import receipt_contract as _rc  # noqa: E402
 
 import disk
 import system
 from disk import GIB, MIB, SECTOR, Refused, need
 
-F2FS_MAGIC = 0xF2F52010
-F2FS_SUPER_OFFSET = 1024
-HEAD_DIGEST_BYTES = 8192
-ALIGN_BYTES = MIB
-DEFAULT_UNIXNU_GIB = 40
-MIN_UNIXNU_GIB = 32
-MAX_UNIXNU_GIB = 50
-MIN_ANDROID_FREE_AFTER_GIB = 20
+F2FS_MAGIC = _rc.F2FS_MAGIC
+F2FS_SUPER_OFFSET = _rc.F2FS_SUPER_OFFSET
+HEAD_DIGEST_BYTES = _rc.HEAD_DIGEST_BYTES
+ALIGN_BYTES = _rc.ALIGN_BYTES
+DEFAULT_UNIXNU_GIB = _rc.DEFAULT_UNIXNU_GIB
+MIN_UNIXNU_GIB = _rc.MIN_UNIXNU_GIB
+MAX_UNIXNU_GIB = _rc.MAX_UNIXNU_GIB
+MIN_ANDROID_FREE_AFTER_GIB = _rc.MIN_ANDROID_FREE_AFTER_GIB
 MIN_BATTERY_PERCENT = 50
 HOLD_CONFIRM_MS = 2000
 
-RECEIPT_DIR = Path('/metadata/unixnu_dual_sys')
-RECEIPT_PATH = RECEIPT_DIR / 'shrink_receipt.json'
-CONSUMED_RECEIPT_PATH = RECEIPT_DIR / 'shrink_receipt.consumed.json'
+RECEIPT_DIR = _rc.RECEIPT_DIR
+RECEIPT_PATH = _rc.RECEIPT_PATH
+CONSUMED_RECEIPT_PATH = _rc.CONSUMED_RECEIPT_PATH
 DEFAULT_F2FS_KO = Path('/opt/installer/installer/f2fs.ko')
 DEFAULT_F2FS_SHRINK = '/usr/bin/f2fs-shrink'
-
-RECEIPT_REQUIRED_FIELDS = (
-    'schema_version',
-    'mode',
-    'userdata_first_lba',
-    'old_last_lba',
-    'new_last_lba',
-    'sector_bytes',
-    'target_unixnu_gib',
-    'unixnu_first_lba',
-    'unixnu_last_lba',
-    'f2fs_blocks_after',
-    'f2fs_block_bytes',
-    'android_free_after_bytes',
-    'head_8k_sha256',
-    'created_at',
-    'consumed',
-    'crc32',
-)
+RECEIPT_REQUIRED_FIELDS = _rc.RECEIPT_REQUIRED_FIELDS
 
 
 def compact_head_sha256(path, length=HEAD_DIGEST_BYTES):
     """Compute SHA-256 of the compact 8 KiB head of raw userdata."""
-    with open(path, 'rb') as fh:
-        data = fh.read(length)
-    need(len(data) == length, f'cannot read {length} bytes from {path} for head digest')
-    return hashlib.sha256(data).hexdigest()
+    try:
+        return _rc.compact_head_sha256(path, length)
+    except ValueError as exc:
+        raise Refused(str(exc)) from exc
 
 
 def detect_userdata_mode(raw_device):
@@ -84,51 +72,8 @@ def detect_userdata_mode(raw_device):
     return 'mode1_plain_f2fs' if magic == F2FS_MAGIC else 'mode2_encrypted'
 
 
-def _canonical_receipt_payload(receipt):
-    body = {k: v for k, v in receipt.items() if k != 'crc32'}
-    return json.dumps(body, sort_keys=True, separators=(',', ':')).encode('utf-8')
-
-
-def receipt_crc32(receipt):
-    return zlib.crc32(_canonical_receipt_payload(receipt)) & 0xffffffff
-
-
-def make_receipt(
-    *,
-    userdata_first_lba,
-    old_last_lba,
-    new_last_lba,
-    target_unixnu_gib,
-    unixnu_first_lba,
-    unixnu_last_lba,
-    f2fs_blocks_after,
-    android_free_after_bytes,
-    head_8k_sha256,
-    sector_bytes=SECTOR,
-    f2fs_block_bytes=4096,
-    created_at=None,
-    consumed=False,
-):
-    """Build a CRC-protected Mode 2 shrink verification receipt (contract shared with Stage 4 Android module)."""
-    rec = {
-        'schema_version': 1,
-        'mode': 'mode2_encrypted',
-        'userdata_first_lba': int(userdata_first_lba),
-        'old_last_lba': int(old_last_lba),
-        'new_last_lba': int(new_last_lba),
-        'sector_bytes': int(sector_bytes),
-        'target_unixnu_gib': int(target_unixnu_gib),
-        'unixnu_first_lba': int(unixnu_first_lba),
-        'unixnu_last_lba': int(unixnu_last_lba),
-        'f2fs_blocks_after': int(f2fs_blocks_after),
-        'f2fs_block_bytes': int(f2fs_block_bytes),
-        'android_free_after_bytes': int(android_free_after_bytes),
-        'head_8k_sha256': str(head_8k_sha256).lower(),
-        'created_at': created_at or datetime.now(timezone.utc).isoformat(),
-        'consumed': bool(consumed),
-    }
-    rec['crc32'] = receipt_crc32(rec)
-    return rec
+receipt_crc32 = _rc.receipt_crc32
+make_receipt = _rc.make_receipt
 
 
 def validate_receipt(receipt_path, raw_device, userdata_part, last_usable, *, expected_target_gib=None):
@@ -139,45 +84,18 @@ def validate_receipt(receipt_path, raw_device, userdata_part, last_usable, *, ex
         rec = json.loads(p.read_text(encoding='utf-8'))
     except (OSError, ValueError) as exc:
         raise Refused(f'缩容校验凭证无法解析: {exc}') from exc
-    need(isinstance(rec, dict), '缩容校验凭证格式无效')
-    missing = [k for k in RECEIPT_REQUIRED_FIELDS if k not in rec]
-    need(not missing, f'缩容校验凭证缺少必需字段: {missing}')
-    need(rec['schema_version'] == 1, f'不支持的凭证版本: {rec["schema_version"]}')
-    need(rec['mode'] == 'mode2_encrypted', f'凭证模式不匹配: {rec["mode"]}')
-    need(rec['consumed'] is False, '该缩容校验凭证已被消费，禁止重复执行 GPT 分割')
-    actual_crc = receipt_crc32(rec)
-    need(int(rec['crc32']) == actual_crc, f'缩容校验凭证 CRC32 校验失败（expected={actual_crc:#x}, got={rec["crc32"]}）')
-    need(rec['sector_bytes'] == SECTOR, f'扇区大小不匹配: {rec["sector_bytes"]} != {SECTOR}')
-    need(rec['f2fs_block_bytes'] == 4096, f'F2FS 块大小不匹配: {rec["f2fs_block_bytes"]}')
-    need(rec['userdata_first_lba'] == userdata_part.first,
-         f'userdata 起始 LBA 已变化（凭证={rec["userdata_first_lba"]}, 当前={userdata_part.first}），硬拦截禁止修改 GPT')
-    need(rec['old_last_lba'] == userdata_part.last,
-         f'userdata 原末尾 LBA 已变化（凭证={rec["old_last_lba"]}, 当前={userdata_part.last}），硬拦截禁止修改 GPT')
-
-    first = rec['userdata_first_lba']
-    new_last = rec['new_last_lba']
-    old_last = rec['old_last_lba']
-    u_first = rec['unixnu_first_lba']
-    u_last = rec['unixnu_last_lba']
-    need(first < new_last < old_last, '凭证中的新 userdata 边界非法')
-    need(new_last + 1 == u_first and u_first <= u_last <= last_usable, '凭证中的 unixnu 分区边界越界或不连续')
-    need((u_first * SECTOR) % ALIGN_BYTES == 0, '凭证中的 unixnu 起始地址未按 1 MiB / 4 KiB 边界对齐')
-    need(MIN_UNIXNU_GIB <= rec['target_unixnu_gib'] <= MAX_UNIXNU_GIB,
-         f'凭证中的目标 unixnu 容量 {rec["target_unixnu_gib"]} GiB 超出允许范围 {MIN_UNIXNU_GIB}–{MAX_UNIXNU_GIB} GiB')
-    if expected_target_gib is not None:
-        need(rec['target_unixnu_gib'] == int(expected_target_gib),
-             f'滑块选择 {expected_target_gib} GiB 与凭证记录 {rec["target_unixnu_gib"]} GiB 不一致')
-
-    new_userdata_bytes = (new_last - first + 1) * SECTOR
-    need(rec['f2fs_blocks_after'] * rec['f2fs_block_bytes'] <= new_userdata_bytes,
-         '凭证记录的缩容后 F2FS 块数超出新 userdata 分区容量')
-    need(rec['android_free_after_bytes'] >= MIN_ANDROID_FREE_AFTER_GIB * GIB,
-         f'缩容后原安卓剩余空间不足 {MIN_ANDROID_FREE_AFTER_GIB} GiB')
-
     live_head_sha = compact_head_sha256(raw_device, HEAD_DIGEST_BYTES)
-    need(rec['head_8k_sha256'] == live_head_sha,
-         '裸 userdata 前 8 KiB 校验哈希与凭证不一致（磁盘头部可能已被改动），硬拦截禁止修改 GPT')
-    return rec
+    try:
+        return _rc.verify_receipt_dict(
+            rec,
+            live_userdata_first=userdata_part.first,
+            live_userdata_last=userdata_part.last,
+            last_usable=last_usable,
+            live_head_8k_sha256=live_head_sha,
+            expected_target_gib=expected_target_gib,
+        )
+    except ValueError as exc:
+        raise Refused(str(exc)) from exc
 
 
 def consume_receipt(receipt_path, consumed_path=None):
@@ -227,16 +145,10 @@ def read_f2fs_super_blocks(raw_device):
 
 def align_unixnu_bounds(userdata_first, userdata_last, last_usable, target_unixnu_gib):
     """Compute contiguous 1 MiB-aligned bounds keeping `userdata_first` strictly unchanged."""
-    need(MIN_UNIXNU_GIB <= target_unixnu_gib <= MAX_UNIXNU_GIB,
-         f'macOS 分区目标容量 {target_unixnu_gib} GiB 超出范围 {MIN_UNIXNU_GIB}–{MAX_UNIXNU_GIB} GiB')
-    # Align end of userdata down to 1 MiB boundary so unixnu starts on an exact 1 MiB / 4 KiB LBA.
-    align_lbas = ALIGN_BYTES // SECTOR
-    desired_unixnu_lbas = target_unixnu_gib * GIB // SECTOR
-    raw_start = last_usable + 1 - desired_unixnu_lbas
-    unixnu_first = (raw_start // align_lbas) * align_lbas
-    new_userdata_last = unixnu_first - 1
-    need(userdata_first < new_userdata_last < unixnu_first <= last_usable, 'calculated partition bounds overflow')
-    return new_userdata_last, unixnu_first, last_usable
+    try:
+        return _rc.align_unixnu_bounds(userdata_first, userdata_last, last_usable, target_unixnu_gib)
+    except ValueError as exc:
+        raise Refused(str(exc)) from exc
 
 
 def compute_macos_breakdown(unixnu_bytes, image_bytes=18579000000, reserve_bytes=system.RESERVE):
