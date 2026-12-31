@@ -47,6 +47,11 @@ required_inactive_boot_chain = [
   "keymaster", "uefisecapp", "shrm", "cpucp", "qupfw",
   "dtbo", "vendor_boot", "vbmeta",
 ]
+# sde carries uefi_a and aop_config_a on this tablet; keep uefi/aop_config configurable (verified when present on target slot,
+# tunable in Stage 4 hardware check if _b counterparts are absent).
+optional_inactive_boot_chain = [
+  "uefi", "aop_config",
+]
 mandatory_backup_partitions = [
   "boot_a", "boot_b", "tz_a", "tz_b", "dtbo_a", "vendor_boot_a",
 ]

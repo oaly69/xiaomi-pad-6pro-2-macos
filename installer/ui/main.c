@@ -214,6 +214,46 @@ static void touch_scan(lv_timer_t *timer)
     }
 }
 
+static int pwr_fds[8];
+static int pwr_fd_count;
+static int pwr_grabbed;
+
+static void power_keys_scan(void)
+{
+    pwr_fd_count = 0;
+    for (int i = 0; i < 32 && pwr_fd_count < 8; i++) {
+        char path[32];
+        snprintf(path, sizeof path, "/dev/input/event%d", i);
+        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0)
+            continue;
+        unsigned long keys[(KEY_MAX + 1) / (8 * sizeof(long)) + 1] = { 0 };
+        int has_power = ioctl(fd, EVIOCGBIT(EV_KEY, sizeof keys), keys) >= 0 &&
+                        (keys[KEY_POWER / (8 * sizeof(long))] >> (KEY_POWER % (8 * sizeof(long))) & 1);
+        if (has_power)
+            pwr_fds[pwr_fd_count++] = fd;
+        else
+            close(fd);
+    }
+}
+
+static void power_guard_tick(lv_timer_t *timer)
+{
+    (void)timer;
+    int want = ui_power_locked();
+    if (want == pwr_grabbed) {
+        if (want) {
+            struct input_event ev;
+            for (int i = 0; i < pwr_fd_count; i++)
+                while (read(pwr_fds[i], &ev, sizeof ev) == (ssize_t)sizeof ev) {}
+        }
+        return;
+    }
+    for (int i = 0; i < pwr_fd_count; i++)
+        ioctl(pwr_fds[i], EVIOCGRAB, want ? 1 : 0);
+    pwr_grabbed = want;
+}
+
 static void device_init(void)
 {
     /* Keep fbcon's cursor and messages off the installer. */
@@ -233,6 +273,8 @@ static void device_init(void)
     if (r)
         rot = (lv_display_rotation_t)((atoi(r) / 90) & 3);
     lv_display_set_rotation(disp, rot);
+    power_keys_scan();
+    lv_timer_create(power_guard_tick, 200, NULL);
     lv_timer_ready(lv_timer_create(touch_scan, 1000, NULL));
 }
 #endif

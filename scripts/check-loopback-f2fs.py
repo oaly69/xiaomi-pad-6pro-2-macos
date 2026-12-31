@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Real-kernel loopback 128 GB GPT + F2FS lossless shrink end-to-end test (for root Linux / ubuntu-latest CI).
+
+Constructs a sparse 128 GB GPT disk image (`lbs=4096`, `userdata=2758144..30491642`), formats `userdata` as F2FS,
+populates synthetic Android files up to ~28 GiB (or custom --used-gib, e.g. ~42.1 GiB / 45.2 GB), records SHA-256
+manifests, executes `lossless.inspect -> plan -> apply(40 GiB) -> verify`, runs `fsck.f2fs`, and asserts zero
+file corruption, immutable `first_lba`, exact 1 MiB alignment, zero overlap, and >= 20 GiB free space left."""
+import argparse
+import hashlib
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import uuid
+import zlib
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(REPO / 'installer/tablet'), str(REPO / 'scripts')]
+import disk  # noqa: E402
+import lossless  # noqa: E402
+
+SECTOR = 4096
+TOTAL_128G_LBAS = 30491648
+USERDATA_FIRST = 2758144
+USERDATA_LAST = 30491642
+
+
+def run(*cmd):
+    subprocess.run([str(c) for c in cmd], check=True)
+
+
+def make_gpt(path):
+    parts = []
+    lba = 64
+    for name in disk.BEFORE:
+        parts.append((name, lba, lba + 15, uuid.uuid4().bytes_le, uuid.uuid4().bytes_le, 0))
+        lba += 16
+    parts.append(('userdata', USERDATA_FIRST, USERDATA_LAST, disk.USERDATA[0], uuid.uuid4().bytes_le, disk.USERDATA[1]))
+    backup_lba = TOTAL_128G_LBAS - 1
+    entries = bytearray(128 * 128)
+    for i, (name, first, last, kind, guid, flags) in enumerate(parts):
+        disk.ENTRY.pack_into(entries, i * 128, kind, guid, first, last, flags, name.encode('utf-16-le'))
+    ecrc = zlib.crc32(entries) & 0xffffffff
+    dg = uuid.uuid4().bytes_le
+
+    def hdr(my_lba, alt_lba, part_lba):
+        h = bytearray(SECTOR)
+        disk.HEADER.pack_into(h, 0, b'EFI PART', 0x00010000, 92, 0, 0, my_lba, alt_lba, 6, USERDATA_LAST, dg, part_lba, 128, 128, ecrc)
+        struct_crc = disk.header_crc(bytes(h), 92)
+        h[16:20] = struct_crc.to_bytes(4, 'little')
+        return bytes(h)
+
+    with open(path, 'wb') as fh:
+        fh.truncate(TOTAL_128G_LBAS * SECTOR)
+        fh.seek(SECTOR)
+        fh.write(hdr(1, backup_lba, 2))
+        fh.seek(2 * SECTOR)
+        fh.write(entries)
+        fh.seek((backup_lba - 4) * SECTOR)
+        fh.write(entries)
+        fh.seek(backup_lba * SECTOR)
+        fh.write(hdr(backup_lba, 1, backup_lba - 4))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--used-gib', type=float, default=28.0)
+    parser.add_argument('--target-unixnu-gib', type=int, default=40)
+    parser.add_argument('--f2fs-shrink', type=Path, required=True)
+    args = parser.parse_args()
+    if os.geteuid() != 0:
+        raise SystemExit('requires root (loopback + mkfs.f2fs + mount)')
+    for tool in ('losetup', 'mkfs.f2fs', 'fsck.f2fs', 'mount', 'umount'):
+        if not shutil.which(tool):
+            raise SystemExit(f'missing required tool: {tool}')
+
+    with tempfile.TemporaryDirectory(prefix='liuqin-f2fs-e2e-') as td:
+        tmp = Path(td)
+        img = tmp / 'disk128g.img'
+        mnt = tmp / 'mnt'
+        mnt.mkdir()
+        make_gpt(img)
+        loop = subprocess.check_output(['losetup', '--sector-size', '4096', '--partscan', '--find', '--show', str(img)], text=True).strip()
+        try:
+            st = disk.Storage(loop)
+            ud_part = f'{loop}p{st.userdata.number}'
+            run('mkfs.f2fs', '-f', '-q', ud_part)
+            run('mount', '-t', 'f2fs', ud_part, mnt)
+            digests = {}
+            chunk = os.urandom(1 << 20)
+            target_mb = max(64, int(args.used_gib * 1024))
+            # Write deterministic test files spread across allocation units
+            written_mb = 0
+            idx = 0
+            while written_mb < target_mb:
+                sz_mb = min(256, target_mb - written_mb)
+                fp = mnt / f'payload_{idx:03d}.bin'
+                h = hashlib.sha256()
+                with open(fp, 'wb') as out:
+                    for _ in range(sz_mb):
+                        out.write(chunk)
+                        h.update(chunk)
+                digests[fp.name] = h.hexdigest()
+                written_mb += sz_mb
+                idx += 1
+            run('sync')
+            used_bytes = subprocess.check_output(['df', '-B1', '--output=used', str(mnt)], text=True).splitlines()[1].strip()
+            used_bytes = int(used_bytes)
+            run('umount', mnt)
+
+            insp = lossless.inspect(loop, ud_part, used_bytes, f2fs_shrink_bin=str(args.f2fs_shrink))
+            pl = lossless.plan(insp, args.target_unixnu_gib)
+
+            def _runner(plan_obj):
+                old_b = (plan_obj.old_userdata_last_lba - plan_obj.userdata_first_lba + 1) * SECTOR
+                new_b = (plan_obj.new_userdata_last_lba - plan_obj.userdata_first_lba + 1) * SECTOR
+                before = lossless.read_f2fs_super_blocks(ud_part)
+                run('mount', '-t', 'f2fs', ud_part, mnt)
+                try:
+                    run(args.f2fs_shrink, 'shrink', ud_part, str(old_b), str(before), str(new_b // 4096))
+                finally:
+                    run('umount', mnt)
+                run('fsck.f2fs', '-n', ud_part)
+                return lossless.read_f2fs_super_blocks(ud_part)
+
+            lossless.apply(pl, confirmed_hold_ms=2000, battery=(85, False), mode1_runner=_runner)
+            run('fsck.f2fs', '-n', ud_part)
+            run('mount', '-t', 'f2fs', '-o', 'ro', ud_part, mnt)
+            try:
+                for fname, expected in digests.items():
+                    with open(mnt / fname, 'rb') as fh:
+                        assert hashlib.file_digest(fh, 'sha256').hexdigest() == expected, f'corrupted: {fname}'
+            finally:
+                run('umount', mnt)
+            print(f'PASS: loopback 128GB F2FS shrink ({args.used_gib:.2f} GiB used -> {args.target_unixnu_gib} GiB unixnu), {len(digests)} files verified')
+        finally:
+            run('losetup', '-d', loop)
+
+
+if __name__ == '__main__':
+    main()

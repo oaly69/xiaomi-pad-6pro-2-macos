@@ -10,4 +10,5 @@ void ui_show(cJSON *page);                          /* draws the page; takes own
 void ui_send(cJSON *answer);                        /* one line on stdout; takes ownership */
 int ui_locate(const char *label, lv_point_t *at);   /* the middle of the label with this text, for tests */
 void ui_input(const char *text);                      /* put text into the page's text field, for tests */
+int ui_power_locked(void);                            /* non-zero while critical shrink/write runs */
 #endif

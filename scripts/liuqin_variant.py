@@ -70,46 +70,67 @@ def load_gate_policy(repo=REPO):
     return tomllib.loads((Path(repo) / GATE_CONFIG).read_text())
 
 
+def _parse_int_strict(value, label, *, suffix=''):
+    if value is None or isinstance(value, bool):
+        raise HardwareGateError(f"缺少或非法{label}: {value!r}")
+    text = str(value).strip().lower()
+    if not text:
+        raise HardwareGateError(f"缺少或为空的{label}: {value!r}")
+    if suffix and text.endswith(suffix):
+        text = text.removesuffix(suffix).strip()
+    if not text:
+        raise HardwareGateError(f"非法{label}: {value!r}")
+    try:
+        return int(text)
+    except (ValueError, TypeError) as exc:
+        raise HardwareGateError(f"非法{label}: {value!r}") from exc
+
+
 def validate_hardware_gate(
     *,
-    device='liuqin',
-    detected_ram_gb=8,
-    detected_panel='m81_36_02_0a',
-    target_ram_gb=8,
-    target_touch_fw=1,
+    device=None,
+    detected_ram_gb=None,
+    detected_panel=None,
+    target_ram_gb=None,
+    target_touch_fw=None,
     lock_tianma=True,
     repo=REPO,
 ):
-    """Hard-block mismatched device, RAM build parameters, or panel/touch-fw pairing."""
+    """Hard-block missing/mismatched device, RAM build parameters, or panel/touch-fw pairing (fail-closed)."""
     policy = load_gate_policy(repo)
     hw = policy['hardware']
-    if device != hw['device']:
+    if device is None or str(device).strip() == '':
+        raise HardwareGateError(f"缺少机型标识: {device!r}，拒绝放行")
+    if str(device).strip() != hw['device']:
         raise HardwareGateError(f"机型不匹配：检测到 {device!r}，仅允许 {hw['device']!r}")
-    try:
-        det_ram = int(str(detected_ram_gb).lower().removesuffix('gb'))
-        tgt_ram = int(str(target_ram_gb).lower().removesuffix('gb'))
-    except ValueError as exc:
-        raise HardwareGateError(f"非法内存参数: detected={detected_ram_gb!r}, target={target_ram_gb!r}") from exc
+    det_ram = _parse_int_strict(detected_ram_gb, '实机内存参数', suffix='gb')
+    tgt_ram = _parse_int_strict(target_ram_gb, '目标内存参数', suffix='gb')
     if det_ram not in (8, 12) or tgt_ram not in (8, 12):
         raise HardwareGateError(f"不支持的内存规格: detected={det_ram}GB, target={tgt_ram}GB")
     if det_ram != tgt_ram:
         raise HardwareGateError(
             f"内存参数误配硬拦截：当前设备为 {det_ram} GB，但目标配置/镜像为 {tgt_ram} GB（错刷高内存表会导致启动崩溃）"
         )
-    panel_key = next((p for p in PANEL_TO_TOUCH_FW if p in (detected_panel or '')), '')
+    if detected_panel is None or not str(detected_panel).strip():
+        raise HardwareGateError(f"缺少屏幕面板 ID: {detected_panel!r}，拒绝刷入以避免触控反向")
+    panel_text = str(detected_panel).strip()
+    panel_key = next((p for p in PANEL_TO_TOUCH_FW if p in panel_text), '')
     if not panel_key:
         raise HardwareGateError(f"无法识别的屏幕面板 ID: {detected_panel!r}，拒绝刷入以避免触控反向")
     if lock_tianma and (panel_key in hw.get('forbidden_panels', []) or panel_key != hw['panel_id']):
         raise HardwareGateError(
             f"面板防误刷硬拦截：检测到华星/非天马面板 {panel_key}，禁止刷入天马专版（touch-fw=1）构建"
         )
+    tgt_fw = _parse_int_strict(target_touch_fw, '触控固件参数')
+    if tgt_fw not in (0, 1):
+        raise HardwareGateError(f"非法触控固件参数: target_touch_fw={target_touch_fw!r}（仅允许 0 或 1）")
     expected_fw = PANEL_TO_TOUCH_FW[panel_key]
-    if int(target_touch_fw) != expected_fw:
+    if tgt_fw != expected_fw:
         raise HardwareGateError(
-            f"触控固件参数与面板冲突：面板 {panel_key} 必须使用 touch-fw={expected_fw}，禁止使用 touch-fw={target_touch_fw}"
+            f"触控固件参数与面板冲突：面板 {panel_key} 必须使用 touch-fw={expected_fw}，禁止使用 touch-fw={tgt_fw}"
         )
     return {
-        'device': device,
+        'device': str(device).strip(),
         'ram_gb': det_ram,
         'panel_id': panel_key,
         'touch_fw': expected_fw,
