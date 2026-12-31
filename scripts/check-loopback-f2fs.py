@@ -80,8 +80,14 @@ def main():
     with tempfile.TemporaryDirectory(prefix='liuqin-f2fs-e2e-') as td:
         tmp = Path(td)
         img = tmp / 'disk128g.img'
-        mnt = tmp / 'mnt'
-        mnt.mkdir()
+        mnt = Path('/data')
+        created_data = False
+        mounts_txt = Path('/proc/mounts').read_text(encoding='utf-8')
+        if any(len(line.split()) >= 2 and line.split()[1] == '/data' for line in mounts_txt.splitlines()):
+            raise SystemExit('/data is already mounted on this host; run check-loopback-f2fs.py inside an isolated mount namespace (unshare -m)')
+        if not mnt.exists():
+            mnt.mkdir(parents=True)
+            created_data = True
         make_gpt(img)
         loop = subprocess.check_output(['losetup', '--sector-size', '4096', '--partscan', '--find', '--show', str(img)], text=True).strip()
         try:
@@ -92,7 +98,6 @@ def main():
             digests = {}
             chunk = os.urandom(1 << 20)
             target_mb = max(64, int(args.used_gib * 1024))
-            # Write deterministic test files spread across allocation units
             written_mb = 0
             idx = 0
             while written_mb < target_mb:
@@ -123,11 +128,11 @@ def main():
                     run(args.f2fs_shrink, 'shrink', ud_part, str(old_b), str(before), str(new_b // 4096))
                 finally:
                     run('umount', mnt)
-                run('fsck.f2fs', '-n', ud_part)
+                run('fsck.f2fs', '-f', '-n', ud_part)
                 return lossless.read_f2fs_super_blocks(ud_part)
 
             lossless.apply(pl, confirmed_hold_ms=2000, battery=(85, False), mode1_runner=_runner)
-            run('fsck.f2fs', '-n', ud_part)
+            run('fsck.f2fs', '-f', '-n', ud_part)
             run('mount', '-t', 'f2fs', '-o', 'ro', ud_part, mnt)
             try:
                 for fname, expected in digests.items():
@@ -138,6 +143,8 @@ def main():
             print(f'PASS: loopback 128GB F2FS shrink ({args.used_gib:.2f} GiB used -> {args.target_unixnu_gib} GiB unixnu), {len(digests)} files verified')
         finally:
             run('losetup', '-d', loop)
+            if created_data:
+                mnt.rmdir()
 
 
 if __name__ == '__main__':

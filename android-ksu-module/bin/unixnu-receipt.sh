@@ -14,7 +14,10 @@ fi
 
 # Print IEEE 802.3 CRC32 (matches Python zlib.crc32) of stdin via RFC 1952 gzip trailer.
 unixnu_ieee_crc32_stdin() {
-  gzip -1 -c 2>/dev/null | tail -c 8 | od -An -tu1 -N 4 -v | awk '
+  _gzip_cmd="gzip"; command -v ux_gzip >/dev/null 2>&1 && _gzip_cmd="ux_gzip"
+  _od_cmd="od"; command -v ux_od >/dev/null 2>&1 && _od_cmd="ux_od"
+  _awk_cmd="awk"; command -v ux_awk >/dev/null 2>&1 && _awk_cmd="ux_awk"
+  "$_gzip_cmd" -1 -c 2>/dev/null | tail -c 8 | "$_od_cmd" -An -tu1 -N 4 -v | "$_awk_cmd" '
     { for (i=1; i<=NF; i++) b[n++] = $i + 0 }
     END {
       if (n != 4) exit 1

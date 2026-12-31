@@ -141,14 +141,14 @@ cmd_probe_f2fs() {
   [ -n "$_bin" ] || json_fail "未内置静态 aarch64 f2fs-shrink 二进制（零写入探测已跳过，请待阶段 5 CI 构建注入后重试）"
   _raw_ud="$(unixnu_part_path userdata 2>/dev/null || echo "")"
   [ -n "$_raw_ud" ] || json_fail "未找到 /dev/block/by-name/userdata"
-  _target="$(unixnu_find_dm_for_raw "$_raw_ud" 2>/dev/null || echo "$_raw_ud")"
-  _out="$("$_bin" probe "$_target" 2>&1)"
+  _dm_ud="$(unixnu_find_dm_for_raw "$_raw_ud" 2>/dev/null || echo "")"
+  _out="$("$_bin" probe "$_raw_ud" 2>&1)"
   _rc=$?
   if [ "$_rc" -ne 0 ]; then
     json_fail "f2fs-shrink probe 失败 (rc=$_rc): $_out"
   fi
-  printf '{"ok":true,"read_only":true,"target":"%s","output":"%s"}\n' \
-    "$(unixnu_json_str "$_target")" "$(unixnu_json_str "$_out")"
+  printf '{"ok":true,"read_only":true,"raw_dev":"%s","dm_dev":"%s","output":"%s"}\n' \
+    "$(unixnu_json_str "$_raw_ud")" "$(unixnu_json_str "$_dm_ud")" "$(unixnu_json_str "$_out")"
 }
 
 cmd_probe_bootlun() {

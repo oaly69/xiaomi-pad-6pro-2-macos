@@ -110,45 +110,53 @@ LIVE_FIRST="$1"; LIVE_LAST="$2"; LIVE_LAST_USABLE="$3"
 [ "$LIVE_FIRST" = "$REQ_FIRST" ] || fail_open 8 "userdata first_lba 已变动（req=$REQ_FIRST, live=$LIVE_FIRST）"
 [ "$LIVE_LAST" = "$REQ_OLD_LAST" ] || fail_open 8 "userdata old_last_lba 已变动（req=$REQ_OLD_LAST, live=$LIVE_LAST）"
 
-# Step 3: Execute online F2FS shrink on dm-* device.
-log_msg "running: $SHRINK_BIN shrink $DM_UD --blocks $TARGET_BLOCKS"
-SHRINK_OUT="$("$SHRINK_BIN" shrink "$DM_UD" --blocks "$TARGET_BLOCKS" 2>&1)"
-SHRINK_RC=$?
-log_msg "f2fs-shrink shrink rc=$SHRINK_RC out=$SHRINK_OUT"
-[ "$SHRINK_RC" -eq 0 ] || fail_open "$SHRINK_RC" "f2fs-shrink shrink 失败: $SHRINK_OUT"
+# Step 3: Probe real f2fs-shrink.c JSON ({"blocks":...,"available_blocks":...,"partition_bytes":...,"mapped":"..."}).
+PRE_PROBE_OUT="$("$SHRINK_BIN" probe "$RAW_UD" 2>&1)"
+PRE_PROBE_RC=$?
+log_msg "pre-shrink probe rc=$PRE_PROBE_RC out=$PRE_PROBE_OUT"
+[ "$PRE_PROBE_RC" -eq 0 ] || fail_open "$PRE_PROBE_RC" "缩容前 f2fs-shrink probe 失败: $PRE_PROBE_OUT"
 
-# Step 4: Secondary probe verification (block_count * 4096 <= target_userdata_bytes).
-PROBE_OUT="$("$SHRINK_BIN" probe "$DM_UD" 2>&1)"
+OLD_BLOCKS="$(printf '%s\n' "$PRE_PROBE_OUT" | ux_awk 'match($0, /"blocks"[[:space:]]*:[[:space:]]*[0-9]+/) { s=substr($0,RSTART,RLENGTH); sub(/.*[^0-9]/,"",s); print s; exit }')"
+PART_BYTES="$(printf '%s\n' "$PRE_PROBE_OUT" | ux_awk 'match($0, /"partition_bytes"[[:space:]]*:[[:space:]]*[0-9]+/) { s=substr($0,RSTART,RLENGTH); sub(/.*[^0-9]/,"",s); print s; exit }')"
+[ -n "$OLD_BLOCKS" ] && [ -n "$PART_BYTES" ] || fail_open 9 "缩容前 probe JSON 缺少 blocks/partition_bytes: $PRE_PROBE_OUT"
+
+# Step 4: Execute online F2FS shrink using exact UniXNU f2fs-shrink.c CLI contract with start/end timestamps.
+START_TS="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+START_EPOCH="$(date '+%s' 2>/dev/null || echo 0)"
+log_msg "shrink start=$START_TS cmd=$SHRINK_BIN shrink $RAW_UD $PART_BYTES $OLD_BLOCKS $TARGET_BLOCKS"
+SHRINK_OUT="$("$SHRINK_BIN" shrink "$RAW_UD" "$PART_BYTES" "$OLD_BLOCKS" "$TARGET_BLOCKS" 2>&1)"
+SHRINK_RC=$?
+END_TS="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+END_EPOCH="$(date '+%s' 2>/dev/null || echo 0)"
+ELAPSED_S="$(ux_awk -v a="$START_EPOCH" -v b="$END_EPOCH" 'BEGIN { print (b>=a ? b-a : 0) }')"
+log_msg "shrink end=$END_TS elapsed=${ELAPSED_S}s rc=$SHRINK_RC out=$SHRINK_OUT"
+[ "$SHRINK_RC" -eq 0 ] || fail_open "$SHRINK_RC" "f2fs-shrink shrink 失败 (start=$START_TS, end=$END_TS, elapsed=${ELAPSED_S}s): $SHRINK_OUT"
+
+# Step 5: Secondary probe verification (blocks * 4096 <= target_userdata_bytes).
+PROBE_OUT="$("$SHRINK_BIN" probe "$RAW_UD" 2>&1)"
 PROBE_RC=$?
-log_msg "f2fs-shrink probe rc=$PROBE_RC out=$PROBE_OUT"
+log_msg "post-shrink probe rc=$PROBE_RC out=$PROBE_OUT"
 [ "$PROBE_RC" -eq 0 ] || fail_open "$PROBE_RC" "缩容后二次 probe 失败: $PROBE_OUT"
 
-BLOCKS_AFTER="$(printf '%s\n' "$PROBE_OUT" | awk '
-  match($0, /block_count[=:[:space:]]*[0-9]+/) {
-    s = substr($0, RSTART, RLENGTH)
-    sub(/.*[^0-9]/, "", s)
-    print s
-    exit
-  }
-')"
-[ -n "$BLOCKS_AFTER" ] || fail_open 9 "二次 probe 未返回 block_count: $PROBE_OUT"
+BLOCKS_AFTER="$(printf '%s\n' "$PROBE_OUT" | ux_awk 'match($0, /"blocks"[[:space:]]*:[[:space:]]*[0-9]+/) { s=substr($0,RSTART,RLENGTH); sub(/.*[^0-9]/,"",s); print s; exit }')"
+[ -n "$BLOCKS_AFTER" ] || fail_open 9 "二次 probe 未返回 blocks 字段: $PROBE_OUT"
 
-if awk -v b="$BLOCKS_AFTER" -v t="$TARGET_BYTES" 'BEGIN { exit !(b * 4096 > t) }'; then
-  fail_open 10 "二次 probe 验证失败：block_count=${BLOCKS_AFTER} 超出目标容量 ${TARGET_BYTES} B"
+if ux_awk -v b="$BLOCKS_AFTER" -v t="$TARGET_BYTES" 'BEGIN { exit !(b * 4096 > t) }'; then
+  fail_open 10 "二次 probe 验证失败：blocks=${BLOCKS_AFTER} 超出目标容量 ${TARGET_BYTES} B"
 fi
 
-# Step 5: Flush buffers and compute compact 8 KiB raw userdata head SHA-256.
-sync
+# Step 6: Flush buffers and compute compact 8 KiB raw userdata head SHA-256.
+ux_sync
 if command -v "$UNIXNU_BLOCKDEV" >/dev/null 2>&1; then
   "$UNIXNU_BLOCKDEV" --flushbufs "$DM_UD" >/dev/null 2>&1 || true
   "$UNIXNU_BLOCKDEV" --flushbufs "$RAW_UD" >/dev/null 2>&1 || true
 fi
-sync
+ux_sync
 
 HEAD_SHA="$(unixnu_head_8k_sha256 "$RAW_UD")"
 [ "${#HEAD_SHA}" -eq 64 ] || fail_open 11 "无法计算裸 userdata 前 8 KiB SHA-256"
 
-# Step 6: Emit canonical Mode 2 shrink_receipt.json atomically and set SELinux label.
+# Step 7: Emit canonical Mode 2 shrink_receipt.json atomically and set SELinux label.
 RECEIPT_JSON="$(unixnu_make_receipt_json \
   "$REQ_FIRST" "$REQ_OLD_LAST" "$REQ_NEW_LAST" "$TARGET_GIB" \
   "$REQ_UX_FIRST" "$REQ_UX_LAST" "$BLOCKS_AFTER" "$FREE_AFTER" "$HEAD_SHA")" \
@@ -156,18 +164,51 @@ RECEIPT_JSON="$(unixnu_make_receipt_json \
 
 RECEIPT_FILE="$UNIXNU_META_DIR/shrink_receipt.json"
 unixnu_write_receipt_atomic "$RECEIPT_FILE" "$RECEIPT_JSON" || fail_open 13 "写入 $RECEIPT_FILE 失败"
-log_msg "wrote receipt to $RECEIPT_FILE (blocks_after=$BLOCKS_AFTER)"
+log_msg "wrote verified receipt to $RECEIPT_FILE (blocks_after=$BLOCKS_AFTER)"
 
-# Step 7: Switch active slot to inactive installer slot (NO mark-boot-successful!) and reboot.
-CUR_IDX="$(unixnu_bootctl_current_slot)" || fail_open 14 "Receipt 已生成，但无法读取当前槽位"
+# Step 8: Short-timeout HAL readiness check before switching slot (NEVER mark-boot-successful).
+# If boot HAL is not yet ready in post-fs-data or fails, KEEP the verified Receipt and boot cleanly into MIUI 14
+# so the user can tap "重启进入 macOS / 安装器" in WebUI manually.
+manual_switch_notice() {
+  _rc="$1"
+  _msg="$2"
+  log_msg "RECEIPT PRESERVED (manual switch required, rc=$_rc): $_msg"
+  _stamp="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+  printf '{"ok":true,"status":"receipt_ready_manual_switch","rc":%s,"blocks_after":%s,"receipt_path":"%s","shrink_start":"%s","shrink_end":"%s","elapsed_sec":%s,"slot_switched":false,"message":"%s","at":"%s"}\n' \
+    "$_rc" "$BLOCKS_AFTER" "$(unixnu_json_str "$RECEIPT_FILE")" "$START_TS" "$END_TS" "$ELAPSED_S" \
+    "$(unixnu_json_str "$_msg")" "$_stamp" > "$UNIXNU_LAST_SHRINK_RESULT"
+  ux_sync
+  exit 0
+}
+
+run_with_short_timeout() {
+  _secs="$1"
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$_secs" "$@"
+  else
+    "$@"
+  fi
+}
+
+command -v "$UNIXNU_BOOTCTL" >/dev/null 2>&1 || manual_switch_notice 127 "缩容校验凭证已保存，但 bootctl 不可用；请进入桌面后在 WebUI 手动切槽重启"
+_probe_slot="$(run_with_short_timeout 5 "$UNIXNU_BOOTCTL" get-current-slot 2>&1)"
+_probe_rc=$?
+case "$_probe_slot" in
+  0|1) [ "$_probe_rc" -eq 0 ] || manual_switch_notice "$_probe_rc" "缩容校验凭证已保存，但 boot HAL 暂未就绪；请进入桌面后在 WebUI 手动切槽重启" ;;
+  *) manual_switch_notice "${_probe_rc:-1}" "缩容校验凭证已保存，但 boot HAL 响应异常（${_probe_slot}）；请进入桌面后在 WebUI 手动切槽重启" ;;
+esac
+CUR_IDX="$_probe_slot"
 INACTIVE_IDX="$(unixnu_inactive_idx "$CUR_IDX")"
 INACTIVE_SFX="$(unixnu_slot_suffix_from_idx "$INACTIVE_IDX")"
-unixnu_bootctl_set_active_no_mark "$INACTIVE_IDX" >/dev/null 2>&1 || fail_open 15 "Receipt 已生成，但 bootctl set-active-boot-slot $INACTIVE_IDX 失败"
+if ! run_with_short_timeout 5 "$UNIXNU_BOOTCTL" set-active-boot-slot "$INACTIVE_IDX" >/dev/null 2>&1; then
+  manual_switch_notice 15 "缩容校验凭证已保存，但 bootctl set-active-boot-slot ${INACTIVE_IDX} 失败或超时；请进入桌面后在 WebUI 手动切槽重启"
+fi
 
 STAMP="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
-printf '{"ok":true,"status":"receipt_ready","blocks_after":%s,"receipt_path":"%s","switched_to":"boot%s","marked_successful":false,"at":"%s"}\n' \
-  "$BLOCKS_AFTER" "$(unixnu_json_str "$RECEIPT_FILE")" "$INACTIVE_SFX" "$STAMP" > "$UNIXNU_LAST_SHRINK_RESULT"
-sync
+printf '{"ok":true,"status":"receipt_ready","blocks_after":%s,"receipt_path":"%s","shrink_start":"%s","shrink_end":"%s","elapsed_sec":%s,"switched_to":"boot%s","marked_successful":false,"at":"%s"}\n' \
+  "$BLOCKS_AFTER" "$(unixnu_json_str "$RECEIPT_FILE")" "$START_TS" "$END_TS" "$ELAPSED_S" "$INACTIVE_SFX" "$STAMP" > "$UNIXNU_LAST_SHRINK_RESULT"
+ux_sync
 
 if [ "${UNIXNU_NO_REBOOT:-0}" != "1" ]; then
   $UNIXNU_REBOOT_CMD

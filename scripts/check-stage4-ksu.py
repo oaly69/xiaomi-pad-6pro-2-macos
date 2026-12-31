@@ -263,22 +263,24 @@ echo "{vdc_out}"
 exit {vdc_rc}
 ''')
 
-    # Mock f2fs-shrink
+    # Mock f2fs-shrink matching exact UniXNU/scripts/dual_sys/f2fs-shrink.c CLI contract.
     default_blocks = probe_blocks if probe_blocks is not None else 17_248_000
+    part_bytes = (USERDATA_LAST - USERDATA_FIRST + 1) * SECTOR
     shrink_bin = _write_exec(bin_dir / 'f2fs-shrink', f'''#!/bin/sh
-if [ "$1" = "probe" ]; then
-  echo "device=$2 block_count={default_blocks} used_blocks=7290000 features=encryption,checkpoint=fs,pin_file,compression"
+if [ "$1" = "probe" ] && [ "$#" -eq 2 ]; then
+  echo '{{"blocks":{default_blocks},"available_blocks":10000000,"partition_bytes":{part_bytes},"mapped":"{dm41}"}}'
   exit 0
 fi
-if [ "$1" = "shrink" ]; then
+if [ "$1" = "shrink" ] && [ "$#" -eq 5 ]; then
   if [ "{shrink_rc}" -ne 0 ]; then
-    echo "shrink ioctl error rc={shrink_rc}" >&2
+    echo "STOP: F2FS shrink failed (errno={shrink_rc})" >&2
     exit {shrink_rc}
   fi
-  echo "shrunk $2 ok"
+  echo "VERIFIED: both F2FS superblocks fit the planned partition"
   exit 0
 fi
-exit 1
+echo "Usage: f2fs-shrink probe RAW | shrink RAW PART_BYTES OLD_BLOCKS LIMIT_BLOCKS" >&2
+exit 2
 ''')
 
     env = os.environ.copy()
@@ -542,6 +544,16 @@ def test_post_fs_data_disarm_failopen_and_success(tmp):
     fake_part = type('P', (), {'first': USERDATA_FIRST, 'last': USERDATA_LAST})()
     validated = lossless.validate_receipt(rec_path, p4['raw_ud'], fake_part, LAST_USABLE_128G, expected_target_gib=40)
     assert validated['f2fs_blocks_after'] == 17_000_000
+    res4 = json.loads((p4['state_dir'] / 'last_shrink_result.json').read_text())
+    assert 'shrink_start' in res4 and 'shrink_end' in res4 and 'elapsed_sec' in res4
+
+    # 5. bootctl unavailable/fails AFTER shrink succeeds -> Receipt MUST be preserved with manual switch notice
+    env5, p5 = prepare_scheduled('pfs_hal_delay', shrink_rc=0, probe_blocks=17_000_000)
+    env5['UNIXNU_BOOTCTL'] = str(tmp / 'nonexistent-bootctl')
+    _run_sh(POST_FS, [], env5, check=True)
+    assert (p5['meta_dir'] / 'shrink_receipt.json').is_file(), 'verified receipt must be preserved when bootctl fails'
+    res5 = json.loads((p5['state_dir'] / 'last_shrink_result.json').read_text())
+    assert res5['status'] == 'receipt_ready_manual_switch' and res5['slot_switched'] is False
     print('PASS: test_post_fs_data_disarm_failopen_and_success')
 
 
@@ -580,6 +592,16 @@ def test_packaging_and_static_checks(tmp):
         assert 'http://' not in content and 'https://' not in content, 'WebUI must be 100% offline with zero CDN links'
     for ref in re.findall(r'(?:src|href)="(\./[^"]+)"', html):
         assert (KSU_MOD / 'webroot' / ref[2:]).is_file(), f'missing WebUI ref {ref}'
+
+    # Literal contract assertions required across Stage 3/4/5
+    ss_txt = (REPO / 'installer/tablet/slot_switch.py').read_text(encoding='utf-8')
+    assert "b'AVB0'" in ss_txt and 'AVBO' not in ss_txt, 'slot_switch.py must check exact AVB0 (digit 0)'
+    for rel in ('firmware/StartStage/start.c', 'installer/init', 'installer/tablet/setup.py'):
+        assert 'liuqin.wish=android' in (REPO / rel).read_text(encoding='utf-8'), f'missing liuqin.wish=android in {rel}'
+    env_txt = (KSU_MOD / 'bin/unixnu-env.sh').read_text(encoding='utf-8')
+    assert '/data/adb/ksu/bin' in env_txt
+    for fn in ('ux_awk', 'ux_gzip', 'ux_od', 'ux_head', 'ux_sha256sum', 'ux_stat', 'ux_sync'):
+        assert f'{fn}()' in env_txt, f'missing BusyBox wrapper {fn}'
 
     # Zero sgdisk -p / hardcoded sda35 / mark-boot-successful calls in runtime scripts
     for p in (*KSU_MOD.rglob('*.sh'),):
