@@ -112,9 +112,9 @@ jobs:
                   txt = p.read_text(encoding='utf-8', errors='ignore')
                   for line in txt.splitlines():
                       s = line.strip()
-                      if s.startswith('#') or s.startswith('//') or s.startswith('*'):
+                      if s.startswith('#') or s.startswith('//') or s.startswith('*') or 'Never hardcodes' in s:
                           continue
-                      if rel != 'android-ksu-module' and 'sda35' in s:
+                      if 'sda35' in s:
                           raise AssertionError(f'hardcoded sda35 in {p}: {s}')
                       if 'sgdisk -p' in s or 'sgdisk" -p' in s:
                           raise AssertionError(f'forbidden sgdisk -p in {p}: {s}')

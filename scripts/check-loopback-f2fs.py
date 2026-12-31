@@ -53,8 +53,19 @@ def make_gpt(path):
         h[16:20] = struct_crc.to_bytes(4, 'little')
         return bytes(h)
 
+    # Write standard GPT Protective MBR at LBA 0 (required by Linux kernel block/partitions/efi.c and partx)
+    import struct
+    pmbr = bytearray(SECTOR)
+    mbr_len = min(TOTAL_128G_LBAS - 1, 0xFFFFFFFF)
+    # Partition entry 1 at offset 446: status=0, CHS=0x000200, type=0xEE, endCHS=0xFFFFFF, first_lba=1, size_lba=mbr_len
+    struct.pack_into('<B3sB3sII', pmbr, 446, 0x00, b'\x00\x02\x00', 0xEE, b'\xff\xff\xff', 1, mbr_len)
+    pmbr[510] = 0x55
+    pmbr[511] = 0xAA
+
     with open(path, 'wb') as fh:
         fh.truncate(TOTAL_128G_LBAS * SECTOR)
+        fh.seek(0)
+        fh.write(pmbr)
         fh.seek(SECTOR)
         fh.write(hdr(1, backup_lba, 2))
         fh.seek(2 * SECTOR)
