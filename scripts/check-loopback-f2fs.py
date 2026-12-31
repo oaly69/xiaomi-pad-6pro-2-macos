@@ -91,9 +91,17 @@ def main():
         make_gpt(img)
         loop = subprocess.check_output(['losetup', '--sector-size', '4096', '--partscan', '--find', '--show', str(img)], text=True).strip()
         try:
+            if shutil.which('udevadm'):
+                subprocess.run(['udevadm', 'settle'], check=False)
             st = disk.Storage(loop)
             ud_part = f'{loop}p{st.userdata.number}'
-            run('mkfs.f2fs', '-f', '-q', ud_part)
+            for _ in range(20):
+                if Path(ud_part).exists():
+                    break
+                import time
+                time.sleep(0.2)
+            assert Path(ud_part).exists(), f'partition device node did not appear: {ud_part}'
+            run('mkfs.f2fs', '-f', '-t', '0', ud_part)
             run('mount', '-t', 'f2fs', ud_part, mnt)
             digests = {}
             chunk = os.urandom(1 << 20)

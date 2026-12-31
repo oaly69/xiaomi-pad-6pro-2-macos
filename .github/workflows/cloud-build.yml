@@ -63,7 +63,7 @@ env:
   UNIXNU_IPSW_BUILD: 26C5035r
   UNIXNU_XNU_TARGET: macosx
   LIUQIN_KERNEL_REPO: "https://github.com/yzddmr6/linux-sm8450-liuqin.git"
-  LIUQIN_KERNEL_REF: "c25f056e0c20"
+  LIUQIN_KERNEL_REF: "c25f056e0c20e7a9fd0632598909568005fdfc56"
   BOOT_MAX_BYTES: "201326592"
 
 defaults:
